@@ -39,6 +39,7 @@ struct Crash {
 struct FaultyIo : Io {
   mutex mu;
   map<int, uint64_t> fileOf;               // fd -> file id
+  map<uint64_t, string> pathOf;            // file id -> path
   map<uint64_t, uint64_t> written, synced; // file id -> bytes
   uint64_t nextFile = 0;
   map<string, int> failAt; // kind -> call number (1-based) that fails
@@ -93,6 +94,7 @@ struct FaultyIo : Io {
       struct stat st;
       uint64_t id = ++nextFile;
       fileOf[fd] = id;
+      pathOf[id] = p;
       written[id] = synced[id] = fstat(fd, &st) == 0 ? uint64_t(st.st_size) : 0;
     }
     return fd;
@@ -500,6 +502,96 @@ static void ackOrdering() {
   }
 }
 
+// Pipelined batches (Store::runBatch) in group mode: every reply comes after
+// an fdatasync covering the whole batch; a failed fdatasync undoes the batch
+// in memory and reports ERR storage for all of it; and no other client can
+// read a batched value before it is durable.
+static void pipelineBatch() {
+  {
+    string d = tempDir();
+    FaultyIo io;
+    Store db(opts(d, Durability::Group, nullptr, &io, 16));
+    atomic<int> early = 0;
+    vector<thread> pool;
+    for (int t = 0; t < 8; t++)
+      pool.emplace_back([&, t] {
+        for (int i = 0; i < 50; i++) {
+          vector<string> reqs;
+          for (int n = 0; n < 8; n++)
+            reqs.push_back("INCR t" + to_string(t) + "k" + to_string(n % 3));
+          reqs.push_back("GET t" + to_string(t) + "k0");
+          auto got = db.runBatch(reqs);
+          CHECK_EQ(got[0], to_string(i * 3 + 1));
+          CHECK_EQ(got[8], to_string(i * 3 + 3));
+          if (!io.ackedDurable())
+            early++;
+        }
+      });
+    for (auto &t : pool)
+      t.join();
+    CHECK(early == 0);
+    string st = db.stats();
+    CHECK(st.find("pipeline_batches=400 ") != string::npos);
+    CHECK(st.find("pipeline_batched_writes=3200") != string::npos);
+    fs::remove_all(d);
+  }
+  {
+    string d = tempDir();
+    FaultyIo io;
+    Store db(opts(d, Durability::Group, nullptr, &io));
+    CHECK_EQ(db.run("SET a 1"), "OK");
+    io.failAt["fdatasync"] = io.calls["fdatasync"] + 1;
+    auto got = db.runBatch({"SET a 2", "INCR a", "SET b 5", "GET a", "BOGUS"});
+    for (auto &r : got)
+      CHECK_EQ(r, "ERR storage");
+    CHECK_EQ(db.run("MGET a b"), "1 (nil)"); // undone in memory
+    CHECK_EQ(db.run("SET c 1"), "ERR storage");
+    fs::remove_all(d);
+  }
+  {
+    // A slow disk widens the window between append and fsync.
+    struct SlowIo : FaultyIo {
+      int fdatasync(int fd) override {
+        this_thread::sleep_for(chrono::milliseconds(5));
+        return FaultyIo::fdatasync(fd);
+      }
+    } io;
+    string d = tempDir();
+    Store db(opts(d, Durability::Group, nullptr, &io, 4));
+    atomic<bool> done = false;
+    atomic<int> seen = 0, dirty = 0;
+    thread reader([&] {
+      while (!done) {
+        string v = db.run("GET x");
+        if (v == "(nil)")
+          continue;
+        // Once a value is visible, its record must already be in the synced
+        // prefix of the log (synced bytes only grow, so checking after the
+        // read is conservative).
+        uint64_t synced = 0;
+        {
+          lock_guard g(io.mu);
+          for (auto &[id, n] : io.synced)
+            if (io.pathOf[id].find("db.log.") != string::npos)
+              synced = max(synced, n);
+        }
+        string log = slurp(d + "/db.log.1").substr(0, synced);
+        seen++;
+        if (log.find(v) == string::npos)
+          dirty++;
+      }
+    });
+    for (int i = 0; i < 40; i++)
+      db.runBatch({"SET x v" + to_string(i) + "a", "SET y " + to_string(i),
+                   "SET x v" + to_string(i) + "b"});
+    done = true;
+    reader.join();
+    CHECK(seen > 0);
+    CHECK(dirty == 0);
+    fs::remove_all(d);
+  }
+}
+
 // Stress check of the acknowledgement invariant while segments rotate.
 // Background: rotation used to install the new segment before taking the
 // sync lock, so a group-commit leader could sync the new file and acknowledge
@@ -615,6 +707,7 @@ int main() {
   diskErrors();
   ackOrdering();
   ackOrderingDuringRotation();
+  pipelineBatch();
   concurrentCompaction();
   legacyImport();
   DONE("persist");

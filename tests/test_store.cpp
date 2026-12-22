@@ -101,6 +101,22 @@ static void modelTest(Durability mode, int shards, uint32_t seed) {
   const char *values[] = {"0",   "1",   "-5", "9223372036854775806",
                           "abc", "007", "+1", "9223372036854775807"};
   const char *ops[] = {"SET", "GET", "DEL", "EXPIRE", "TTL", "INCR", "MGET"};
+  vector<string> batch, want;
+  bool batching = false;
+  size_t target = 1;
+  auto flush = [&] {
+    if (batch.size() == 1) {
+      CHECK_EQ(db->run(batch[0]), want[0]);
+    } else if (!batch.empty()) {
+      auto got = db->runBatch(batch);
+      CHECK(got.size() == want.size());
+      for (size_t n = 0; n < got.size(); n++)
+        CHECK_EQ(got[n], want[n]);
+    }
+    batch.clear(), want.clear();
+    batching = rng() % 2;
+    target = 2 + rng() % 12;
+  };
   for (int i = 0; i < 20000; i++) {
     string op = ops[rng() % 7], k = "k" + to_string(rng() % 24), x;
     vector<string> keys;
@@ -119,19 +135,31 @@ static void modelTest(Durability mode, int shards, uint32_t seed) {
         req += " " + keys.back();
       }
     }
-    CHECK_EQ(db->run(req), ref.run(op, k, x, keys));
+    // Half the time requests are queued and sent as one pipelined batch
+    // (Store::runBatch), which must give exactly the one-at-a-time replies.
+    if (rng() % 9 == 0)
+      req = "BOGUS " + k; // a parse error inside a batch
+    batch.push_back(req);
+    want.push_back(req.rfind("BOGUS", 0) == 0 ? "ERR syntax"
+                                              : ref.run(op, k, x, keys));
+    if (!batching || batch.size() >= target)
+      flush();
     if (rng() % 50 == 0)
-      now += rng() % 3;
+      flush(), now += rng() % 3;
     if (rng() % 200 == 0)
-      db->clean();
-    if (!dir.empty() && rng() % 1500 == 0)
+      flush(), db->clean();
+    if (!dir.empty() && rng() % 1500 == 0) {
+      flush();
       CHECK_EQ(db->snapshot(), "OK");
+    }
     if (!dir.empty() && rng() % 1000 == 0) {
+      flush();
       db.reset(); // restart; expired keys must not come back
       now += rng() % 3;
       db = open();
     }
   }
+  flush();
   if (!dir.empty()) {
     db.reset();
     db = open();

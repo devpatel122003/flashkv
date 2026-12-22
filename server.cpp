@@ -66,30 +66,91 @@ static bool transfer(int s, void *buf, size_t n, bool output) {
   return true;
 }
 
-// Runs every complete command in `in`, appending RESP replies to `out`.
-// Returns false on a protocol error (the caller closes the connection).
+// Pipelined requests that arrived together go to Store::runBatch, so in group
+// mode one connection's writes share an fsync. --no-pipeline-batch runs them
+// one at a time instead (the version 1 behaviour), for comparison.
+static bool g_batch = true;
+constexpr size_t kMaxBatch = 1024;
+// Bounds the replies one batch can produce: a read may return a full frame,
+// a write returns a few bytes. Keeps a client that never reads from making
+// the server queue more than about this much per connection.
+constexpr size_t kBatchReplyBudget = 1 << 20;
+static size_t replyCost(const string &req) {
+  bool read = req.rfind("GET", 0) == 0 || req.rfind("MGET", 0) == 0 ||
+              req.rfind("STATS", 0) == 0;
+  return read ? kMaxFrame + 16 : 64;
+}
+
+static vector<string> runAll(Store &store, const vector<string> &reqs) {
+  if (g_batch)
+    return store.runBatch(reqs);
+  vector<string> out;
+  for (auto &r : reqs)
+    out.push_back(store.handle(r));
+  return out;
+}
+
+// Runs every complete command in `in` (up to kMaxBatch), appending RESP
+// replies to `out`. Returns false on a protocol error (the caller closes the
+// connection after sending what is in `out`).
 static bool runResp(RespDecoder &in, Store &store, string &out) {
-  vector<string> args;
-  for (;;) {
+  vector<string> args, natives;
+  vector<RespCall> calls;
+  bool ok = true;
+  size_t budget = 0;
+  while (calls.size() < kMaxBatch && budget < kBatchReplyBudget) {
     auto st = in.next(args);
     if (st == RespDecoder::Status::NeedMore)
-      return true;
+      break;
     if (st == RespDecoder::Status::Bad) {
-      out += "-ERR Protocol error\r\n";
-      return false;
+      ok = false;
+      break;
     }
     if (args.empty())
       continue; // blank inline line
-    auto call = respTranslate(args);
-    out += call.reply.empty() ? respReply(call.kind, store.handle(call.native))
-                              : call.reply;
+    calls.push_back(respTranslate(args));
+    if (calls.back().reply.empty()) {
+      natives.push_back(calls.back().native);
+      budget += replyCost(natives.back());
+    }
   }
+  auto replies = runAll(store, natives);
+  size_t next = 0;
+  for (auto &c : calls)
+    out += c.reply.empty() ? respReply(c.kind, replies[next++]) : c.reply;
+  if (!ok)
+    out += "-ERR Protocol error\r\n";
+  return ok;
 }
 
-// RESP over thread-per-connection: replies to everything that arrived in one
-// read are sent together, so pipelined clients get one send per batch.
-static void serveResp(int client, Store &store) {
-  RespDecoder in;
+// Native frames: everything complete in `in` (up to kMaxBatch) runs as one
+// batch. Returns false on a bad frame length.
+static bool runNative(FrameDecoder &in, Store &store, string &out) {
+  vector<string> reqs;
+  string req;
+  bool ok = true;
+  size_t budget = 0;
+  while (reqs.size() < kMaxBatch && budget < kBatchReplyBudget) {
+    auto st = in.next(req);
+    if (st == FrameDecoder::Status::NeedMore)
+      break;
+    if (st == FrameDecoder::Status::BadLength) {
+      ok = false;
+      break;
+    }
+    reqs.push_back(req);
+    budget += replyCost(req);
+  }
+  for (auto &r : runAll(store, reqs))
+    out += encodeFrame(r);
+  return ok;
+}
+
+// Thread-per-connection loop for a decoder: read what is available, run all
+// complete requests, send all replies with one send().
+template <class Decoder, class Run>
+static void serveBuffered(int client, Store &store, Run run) {
+  Decoder in;
   char buf[1 << 16];
   string out;
   for (;;) {
@@ -99,18 +160,21 @@ static void serveResp(int client, Store &store) {
     if (k <= 0)
       break;
     in.feed(buf, size_t(k));
-    out.clear();
-    bool ok = runResp(in, store, out);
-    if (!out.empty() && !transfer(client, out.data(), out.size(), true))
-      break;
+    bool ok = true;
+    do { // more than kMaxBatch requests may be buffered
+      out.clear();
+      ok = run(in, store, out);
+      if (!out.empty() && !transfer(client, out.data(), out.size(), true))
+        ok = false;
+    } while (ok && !out.empty() && in.buffered());
     if (!ok)
       break;
   }
-  close(client);
 }
 
-// Thread-per-connection handler (unchanged I/O pattern from version 1 for the
-// native protocol; RESP clients are detected by their first byte).
+// Thread-per-connection handler. RESP clients are detected by their first
+// byte. Native clients get the version 1 I/O pattern (exact reads, one
+// request at a time) with --no-pipeline-batch, and batched reads otherwise.
 static void serve(int client, Store &store, int idleMs) {
   int one = 1;
   setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -122,8 +186,16 @@ static void serve(int client, Store &store, int idleMs) {
   do
     peeked = recv(client, &first, 1, MSG_PEEK);
   while (peeked < 0 && errno == EINTR);
-  if (peeked == 1 && looksLikeResp(first))
-    return serveResp(client, store);
+  if (peeked == 1 && looksLikeResp(first)) {
+    serveBuffered<RespDecoder>(client, store, runResp);
+    close(client);
+    return;
+  }
+  if (g_batch) {
+    serveBuffered<FrameDecoder>(client, store, runNative);
+    close(client);
+    return;
+  }
   uint32_t len;
   while (transfer(client, &len, 4, false)) {
     auto n = ntohl(len);
@@ -219,16 +291,14 @@ static int runEventLoop(int s, Store &db, const Config &cfg) {
   // Runs complete requests until the output cap is reached. Returns false on
   // a bad frame length.
   auto process = [&](Conn &c) {
-    if (c.proto == Conn::Proto::Resp)
-      return runResp(c.resp, db, c.out);
-    string req;
     while (c.out.size() - c.sent < kOutCap) {
-      auto st = c.in.next(req);
-      if (st == FrameDecoder::Status::BadLength)
+      size_t before = c.out.size();
+      bool ok = c.proto == Conn::Proto::Resp ? runResp(c.resp, db, c.out)
+                                             : runNative(c.in, db, c.out);
+      if (!ok)
         return false;
-      if (st == FrameDecoder::Status::NeedMore)
-        break;
-      c.out += encodeFrame(db.handle(req));
+      if (c.out.size() == before)
+        break; // nothing complete left
     }
     return true;
   };
@@ -354,6 +424,8 @@ static bool parseArgs(int argc, char **argv, Config &cfg) {
       cfg.fsyncDelayUs = stoi(val());
     else if (a == "--event-loop")
       cfg.eventLoop = true;
+    else if (a == "--no-pipeline-batch")
+      g_batch = false;
     else if (a == "--evict") {
       auto v = val();
       cfg.store.evict = v == "lru"      ? Evict::Lru
