@@ -1,60 +1,137 @@
 # FlashKV
 
-FlashKV is a small database that stores values under names called keys. It keeps them in memory for quick access and can log changes to disk so they survive a restart.
+A small key/value server in C++20 for one machine: sharded in-memory state,
+a checksummed write-ahead log with snapshots, and a benchmark lab built to
+answer one question: **why were 16 shards slower than 1 on my workload?**
 
-## Try a simple example
+![Terminal recording of the demo: pipelined commands, an expiring key, kill -9, restart, recovered values](docs/demo/demo.png)
 
-Think of a counter and a temporary access code. The demo increases the counter from 5 to 7, lets a second key expire, then kills and restarts the server.
+The demo above is real output from `sh docs/demo/demo.sh`
+([transcript](docs/demo/demo.txt)). It pipelines `SET`, `GET` and `INCR`,
+gives one key a 1-second TTL, compacts the log, writes once more, kills the
+server with `SIGKILL`, restarts it, and reads back: the counter survives, the
+expired key stays gone.
 
-**What to look for**
+## The result
 
-The final line should read `7 (nil)`. The counter survived and the expired key is absent. The demo starts its own local server on port 16379.
+Sixteen shards were not slower in general. In memory mode the old benchmark
+was measuring its Python client, and 1 vs 16 shards were within noise. With
+an fsync per write, 16 shards had a worse p99 because writers queued for the
+one log lock while holding their shard locks. **Group commit, which lets
+writers on different shards share an fsync, doubled durable throughput with
+16 shards (median 65.8k vs 32.8k ops/s, 5 alternating runs each) and left
+1 shard unchanged.** [Method, tables and caveats](BENCHMARKS.md) ·
+[interactive charts](docs/bench/index.html) ·
+[raw data](bench/runs/).
 
-## Get the code
+## Quick start
 
-If you already have the implementation branch, skip this step. Otherwise, install Git and run
+Needs Linux, a C++20 compiler (GCC 13 tested), CMake 3.16+, zlib headers and
+Python 3.10+ (standard library only).
 
 ```bash
-git clone --branch implementation https://github.com/devpatel122003/flashkv.git
+git clone https://github.com/devpatel122003/flashkv.git
 cd flashkv
+cmake -S . -B build && cmake --build build -j
 ```
 
-## Run the demo
+Run the tests (unit, model-based, crash and corruption, integration):
 
-Use Linux, C++20, CMake, zlib development headers and Python 3.12. From this folder in Bash, run the following commands in order. 
- 
 ```bash
-cmake -S . -B build && cmake --build build -j2
+ctest --test-dir build --output-on-failure
+```
+
+Run the demos. Both start their own server on a free or fixed loopback port
+and delete their data when done.
+
+```bash
 python3 client.py demo
 ```
 
-The pipeline prints OK, 5, 6, OK, 1, OK, 7. After a forced restart, expect 7 (nil). Start `build/server 16 data.aof`, then use `python3 client.py SET counter 9` and `python3 client.py INCR counter`. Omit the path for memory-only mode. A third argument selects buffered mode. Run `sh sanitize.sh` for separate address/undefined and thread checks. Pass 1000000 to the benchmark for a larger run.
-
-Each frame is a four-byte big-endian length and 1–65536 bytes of whitespace-separated tokens. Replies have the same framing. One thread per accepted client, maximum 64 clients, two-second socket idle timeout, one response in flight. SET key value clears TTL. GET and MGET use (nil) for absent values, so reserve that string. DEL and EXPIRE key seconds return 1 on change and 0 if missing. TTL returns seconds, -1 without expiry and -2 if absent. INCR starts at zero and rejects invalid or overflowing signed integers. SNAPSHOT takes all shard locks. Capacity is 64 MiB of key/value bytes excluding overhead.
-
-The single writer serializes mutations, including capacity accounting. Sync mode waits for fdatasync. Buffered acknowledgements can be lost on a host crash. Records use native-endian length, inverse length and CRC32 followed by resolved state. Only incomplete tails are truncated. Keep the log beside its matching snapshot and never replace only one. The atomic rename lacks directory fsync. The format targets local process recovery. Replication, power-loss testing, binary values and compaction are pending.
-
-## Verification
-
-After stopping the demo, run these commands in the same environment.
-
 ```bash
-ctest --test-dir build --output-on-failure && python3 client.py demo
-python3 client.py bench 10000
+sh docs/demo/demo.sh
 ```
 
-Stop the server with Ctrl+C if running. Use a disposable working copy for generated state.
+Start a server yourself and talk to it:
+
+```bash
+build/server --shards 16 --path data/db --mode group
+```
+
+```bash
+python3 client.py SET counter 9 && python3 client.py INCR counter
+```
+
+Stop it with Ctrl+C (SIGTERM and SIGINT stop it cleanly), then remove the
+data with `rm -r data`. Without `--path` the server is memory-only. The
+version 1 form `build/server 16 data/db [buffered]` still works.
 
 ## How it works
 
-```text
-Loopback TCP → frame reader → ordered shard locks → checked append log → reply
+```mermaid
+flowchart LR
+  C[Clients] -->|"4-byte length + tokens"| S["server.cpp<br/>thread per connection<br/>(--event-loop: epoll prototype)"]
+  S --> P["protocol.cpp<br/>FrameDecoder, parseCommand"]
+  P --> R["Store::run<br/>lock shards once each,<br/>ascending order"]
+  R -->|reads| M[("16 shards<br/>unordered_map")]
+  R -->|writes| L["log lock<br/>capacity check, append"]
+  L --> W["Log (persist.cpp)<br/>sync: fdatasync under lock<br/>group: shared fdatasync"]
+  W --> F[("db.log.N segments<br/>db.snap.N, db.manifest")]
+  T["maintenance thread<br/>expiry sweep, compaction"] --> M
+  T --> W
 ```
 
-Start with [store.cpp](store.cpp) to see how the database handles commands, expiration and recovery.
+* [docs/DESIGN.md](docs/DESIGN.md): requirements, command semantics, the
+  group-commit decision and the alternative I rejected.
+* [docs/DURABILITY.md](docs/DURABILITY.md): what each acknowledgement mode
+  guarantees, the file format, the recovery policy for torn and corrupt
+  records, and the compaction steps.
+* [BENCHMARKS.md](BENCHMARKS.md): every experiment, with confounders.
+* [docs/ARTICLE.md](docs/ARTICLE.md): the investigation as a short write-up.
 
-## Measured results
+Start reading at [store.cpp](store.cpp) (`Store::attempt`) for command
+handling and locking, then [persist.cpp](persist.cpp) (`Log::recover`,
+`Log::waitDurable`) for the log.
 
-All 48 load configurations completed 10,000 operations each. A synchronized log serializes writes even with 16 shards.
+## Commands
 
-[Benchmark details](BENCHMARKS.md) · [Raw results](results.jsonl) · [Project requirements](PROJECT.md)
+`SET key value`, `GET key`, `DEL key`, `EXPIRE key seconds`, `TTL key`,
+`INCR key`, `MGET key...`, `SNAPSHOT`, `STATS`. Frames are a 4-byte
+big-endian length and 1-65,536 bytes of whitespace-separated tokens. Missing
+keys read as `(nil)`, so that string cannot be stored meaningfully. Full rules
+are in [docs/DESIGN.md](docs/DESIGN.md).
+
+| Server flag | Default | Meaning |
+|---|---|---|
+| `--mode` | `sync` with a path, else `memory` | `memory`, `buffered`, `sync`, `group` (see DURABILITY.md) |
+| `--shards` | 1 | number of lock-protected hash shards |
+| `--maxmemory` | 67108864 | key+value bytes allowed |
+| `--evict` | `reject` | `reject`, `lru`, `lfu` (approximate, sampled) |
+| `--max-conns` / `--idle-ms` | 64 / 2000 | connection cap, idle and slow-reader timeout |
+| `--compact-bytes` | 67108864 | background compaction threshold, 0 = off |
+| `--group-batch` / `--group-wait-us` | 0 / 0 | group commit caps |
+| `--port` | 16379 | loopback port |
+
+## Limitations
+
+* Single machine, loopback only. No replication, authentication or TLS.
+* Keys and values cannot contain whitespace (version 1 protocol).
+* Crash tests cover process crashes. Power loss is not tested; the sync and
+  group guarantees assume the disk honours `fdatasync`.
+* Pipelined writes on one connection are made durable one at a time, so with
+  deep pipelines Redis is several times faster on durable writes.
+* The event-loop server is a prototype for experiments and is not the default.
+* Benchmarks ran on one 4-CPU virtual machine with client and server on the
+  same host.
+
+## Development
+
+```bash
+sh sanitize.sh
+```
+
+runs every C++ suite under AddressSanitizer + UndefinedBehaviorSanitizer and
+then ThreadSanitizer. Formatting is `clang-format` (LLVM style) for C++ and
+`ruff format` / `ruff check` for Python. CI runs the deterministic suite and a
+benchmark smoke test; the full benchmark profiles are manual
+(see [.github/workflows/test.yml](.github/workflows/test.yml)).

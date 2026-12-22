@@ -1,0 +1,23 @@
+# 1. Start a durable server (group commit, 4 shards)
+flashkv: initialized a new store at /tmp/flashkv-demo-XHaVMY/db
+# 2. Six commands in one write, replies in order
+  SET counter 5   -> OK
+  INCR counter    -> 6
+  INCR counter    -> 7
+  SET code 1234   -> OK
+  EXPIRE code 1   -> 1
+  TTL code        -> 1
+# 3. Compact: snapshot the state and start a new log segment, then write again
+$ SNAPSHOT
+OK
+$ INCR counter
+8
+# 4. Kill the server with SIGKILL (no shutdown, no final flush)
+  killed; waiting 1.2 s so 'code' passes its expiry while the server is down
+# 5. Restart and read back
+flashkv: recovered generation 2 (2 snapshot entries, 1 log records, 1 segments)
+$ MGET counter code
+8 (nil)
+$ TTL code
+-2
+# checked: counter survived (8), the expired key stayed gone

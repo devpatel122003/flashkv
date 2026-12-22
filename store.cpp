@@ -1,156 +1,311 @@
 #include "store.hpp"
+#include "protocol.hpp"
 #include <charconv>
-#include <fcntl.h>
+#include <chrono>
 #include <limits>
 #include <set>
-#include <sstream>
-#include <sys/file.h>
-#include <unistd.h>
-#include <zlib.h>
+#include <stdexcept>
 using namespace std;
 using S = string;
 using I = long long;
-struct Header {
-  uint32_t n, inv, crc;
-};
-static bool writeall(int fd, const void *p, size_t n) {
-  while (n) {
-    auto k = write(fd, p, n);
-    if (k < 0 && errno == EINTR)
-      continue;
-    if (k <= 0)
-      return false;
-    n -= k;
-    p = (const char *)p + k;
-  }
-  return true;
-}
-static bool appendRecord(int fd, const S &s) {
-  uint32_t n = s.size();
-  Header h{n, ~n, (uint32_t)crc32(0, (const Bytef *)s.data(), n)};
-  return writeall(fd, &h, sizeof h) && writeall(fd, s.data(), n);
-}
-static S record(const S &k, const S &v, I e) {
-  return k + " " + to_string(e) + " " + v;
-}
+
 static bool number(const S &s, I &n) {
   auto [end, err] = from_chars(s.data(), s.data() + s.size(), n);
   return err == errc{} && end == s.data() + s.size();
 }
+
+// Locks `m`, adding the wait to the counters only when it was contended.
+static unique_lock<mutex> timedLock(mutex &m, atomic<uint64_t> &waitNs,
+                                    atomic<uint64_t> &contended) {
+  if (m.try_lock())
+    return unique_lock<mutex>(m, adopt_lock);
+  auto t = chrono::steady_clock::now();
+  m.lock();
+  waitNs += uint64_t(chrono::duration_cast<chrono::nanoseconds>(
+                         chrono::steady_clock::now() - t)
+                         .count());
+  contended++;
+  return unique_lock<mutex>(m, adopt_lock);
+}
+
+static StoreOptions legacyOptions(int count, S path, bool durable,
+                                  function<I()> now, size_t cap) {
+  StoreOptions o;
+  o.shards = count;
+  o.path = std::move(path);
+  o.mode = o.path.empty() ? Durability::Memory
+           : durable      ? Durability::Sync
+                          : Durability::Buffered;
+  o.clock = std::move(now);
+  o.maxBytes = cap;
+  return o;
+}
+
 Store::Store(int count, S path, bool durable, function<I()> now, size_t cap)
-    : shards(count), clock(now), file(path), sync(durable), limit(cap) {
-  if (!count)
+    : Store(legacyOptions(count, std::move(path), durable, std::move(now),
+                          cap)) {}
+
+Store::Store(StoreOptions options)
+    : shards(options.shards > 0 ? size_t(options.shards) : 0),
+      clock(options.clock), opt(std::move(options)), limit(opt.maxBytes),
+      rng(opt.seed) {
+  if (shards.empty())
     throw invalid_argument("shards");
-  if (path.empty())
+  if (opt.path.empty()) {
+    opt.mode = Durability::Memory;
     return;
-  fd = open(path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0600);
-  if (fd < 0)
-    throw runtime_error("open");
-  try {
-    if (flock(fd, LOCK_EX | LOCK_NB))
-      throw runtime_error("locked");
-    auto replay = [&](int in, bool snap) {
-      off_t pos = 0;
-      while (true) {
-        Header h{};
-        auto n = read(in, &h, sizeof h);
-        if (!n)
-          break;
-        if (n < 0)
-          throw runtime_error("read");
-        if (n == sizeof h && (h.inv != ~h.n || h.n > 70000))
-          throw runtime_error("corrupt header");
-        S s(h.n <= 70000 ? h.n : 0, ' ');
-        auto got = n == sizeof h ? read(in, s.data(), s.size()) : 0;
-        if (got < 0)
-          throw runtime_error("read");
-        if (n != sizeof h || got != h.n) {
-          if (snap || ftruncate(in, pos))
-            throw runtime_error("truncated");
-          break;
-        }
-        if (crc32(0, (const Bytef *)s.data(), h.n) != h.crc)
-          throw runtime_error("checksum");
-        istringstream stream(s);
-        S k, v;
-        I e;
-        if (!(stream >> k >> e))
-          throw runtime_error("record");
-        if (snap && pos == 0) {
-          if (k != "@" || e < 0 || e > lseek(fd, 0, SEEK_END) ||
-              lseek(fd, e, SEEK_SET) < 0)
-            throw runtime_error("offset");
-        } else {
-          stream >> v;
-          auto &m = shards[shard(k)].data;
-          if (m.contains(k))
-            used -= k.size() + m.at(k).value.size();
-          m.erase(k);
-          if (!v.empty() && (!e || e > clock())) {
-            m[k] = {v, e};
-            used += k.size() + v.size();
-          }
-        }
-        pos = lseek(in, 0, SEEK_CUR);
-      }
-      if (snap && !pos)
-        throw runtime_error("empty snapshot");
-    };
-    int sn = open((file + ".snap").c_str(), O_RDONLY);
-    if (sn >= 0) {
-      try {
-        replay(sn, true);
-      } catch (...) {
-        close(sn);
-        throw;
-      }
-      close(sn);
-    }
-    replay(fd, false);
-  } catch (...) {
-    close(fd);
-    throw;
+  }
+  if (opt.mode == Durability::Memory)
+    throw invalid_argument("memory mode takes no path");
+  Log::Mode m = opt.mode == Durability::Buffered ? Log::Mode::Buffered
+                : opt.mode == Durability::Sync   ? Log::Mode::Sync
+                                                 : Log::Mode::Group;
+  log = make_unique<Log>(
+      opt.path, m, opt.io ? *opt.io : Io::system(),
+      [this](const Mutation &mu) { applyRecovered(mu); },
+      [this](const char *point) {
+        if (crashHook)
+          crashHook(point);
+      },
+      opt.groupMaxBatch, opt.groupMaxWaitUs);
+}
+
+Store::~Store() = default;
+
+void Store::applyRecovered(const Mutation &m) {
+  auto &map = shards[shard(m.key)].data;
+  auto it = map.find(m.key);
+  if (it != map.end()) {
+    used -= m.key.size() + it->second.value.size();
+    map.erase(it);
+  }
+  if (!m.del && !m.value.empty() && (!m.expiry || m.expiry > clock())) {
+    map[m.key] = Entry{m.value, m.expiry, ++tick, 0};
+    used += m.key.size() + m.value.size();
   }
 }
-Store::~Store() {
-  if (fd >= 0)
-    close(fd);
+
+unique_lock<mutex> Store::lockLog() {
+  return timedLock(loglock, logWaitNs, logContended);
 }
-S Store::snapshot() {
-  if (fd < 0)
-    return "ERR memory";
+
+S Store::handle(const S &msg) {
+  if (msg == "SNAPSHOT")
+    return snapshot();
+  if (msg == "STATS")
+    return stats();
+  return run(msg);
+}
+
+S Store::run(S request) {
+  Command cmd;
+  if (auto err = parseCommand(request, cmd))
+    return err;
+  ops++;
+  S reply;
+  if (attempt(cmd, false, reply) == Outcome::NeedEviction)
+    attempt(cmd, true, reply); // slow path: every shard locked, may evict
+  return reply;
+}
+
+// Picks a victim among a few random entries (approximate LRU/LFU, as in
+// Redis). Caller holds every shard lock and the log lock.
+bool Store::evictFor(size_t need, const S &keep, vector<Mutation> &evicted) {
+  for (int guard = 0; used + need > limit && guard < 100000; guard++) {
+    Shard *best = nullptr;
+    unordered_map<S, Entry>::iterator victim;
+    for (size_t s = 0; s < opt.evictSamples * 4 && s < 64; s++) {
+      auto &sh = shards[rng() % shards.size()];
+      auto &m = sh.data;
+      if (m.empty())
+        continue;
+      size_t b = rng() % m.bucket_count();
+      for (size_t tries = 0; tries < m.bucket_count() && !m.bucket_size(b);
+           tries++)
+        b = (b + 1) % m.bucket_count();
+      for (auto it = m.begin(b); it != m.end(b); ++it) {
+        if (it->first == keep)
+          continue;
+        auto worse = [&](const Entry &a, const Entry &c) {
+          return opt.evict == Evict::Lfu
+                     ? (a.hits != c.hits ? a.hits < c.hits
+                                         : a.touched < c.touched)
+                     : a.touched < c.touched;
+        };
+        if (!best || worse(it->second, victim->second)) {
+          best = &sh;
+          victim = m.find(it->first);
+        }
+        break;
+      }
+      if (s + 1 >= opt.evictSamples && best)
+        break;
+    }
+    if (!best)
+      return false;
+    used -= victim->first.size() + victim->second.value.size();
+    evicted.push_back(Mutation{true, victim->first, "", 0});
+    best->data.erase(victim);
+    evictions++;
+  }
+  return used + need <= limit;
+}
+
+Store::Outcome Store::attempt(const Command &cmd, bool allShards, S &reply) {
+  const S &op = cmd.op;
+  set<size_t> order;
+  if (allShards)
+    for (size_t i = 0; i < shards.size(); i++)
+      order.insert(i);
+  else
+    for (auto &k : cmd.keys)
+      order.insert(shard(k));
+  // Ascending order, each shard once: reversed MGETs cannot deadlock.
   vector<unique_lock<mutex>> locks;
-  for (auto &sh : shards)
-    locks.emplace_back(sh.lock);
-  lock_guard guard(loglock);
-  if (failed || fsync(fd))
-    return "ERR storage";
-  S name = file + ".snap", tmp = name + ".tmp";
-  int out = open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW, 0600);
-  if (out < 0)
-    return "ERR snapshot";
-  bool ok = appendRecord(out, "@ " + to_string(lseek(fd, 0, SEEK_END)));
-  for (auto &sh : shards)
-    for (auto &[k, e] : sh.data)
-      ok = ok && appendRecord(out, record(k, e.value, e.expiry));
-  ok = ok && fsync(out) == 0;
-  close(out);
-  return ok && rename(tmp.c_str(), name.c_str()) == 0 ? "OK" : "ERR snapshot";
+  for (auto i : order)
+    locks.push_back(timedLock(shards[i].lock, shardWaitNs, shardContended));
+  I now = clock();
+  bool track = opt.evict != Evict::Reject;
+  auto find = [&](const S &key) -> Entry * {
+    auto &m = shards[shard(key)].data;
+    auto it = m.find(key);
+    if (it == m.end())
+      return nullptr;
+    if (it->second.expiry && it->second.expiry <= now) {
+      auto g = lockLog();
+      used -= key.size() + it->second.value.size();
+      m.erase(it);
+      return nullptr;
+    }
+    if (track) {
+      it->second.touched = ++tick;
+      if (it->second.hits < UINT32_MAX)
+        it->second.hits++;
+    }
+    return &it->second;
+  };
+  if (op == "MGET") {
+    S result;
+    for (auto &key : cmd.keys) {
+      auto e = find(key);
+      if (!result.empty())
+        result += " ";
+      result += e ? e->value : "(nil)";
+      if (result.size() > kMaxFrame)
+        return reply = "ERR output", Outcome::Done;
+    }
+    return reply = result, Outcome::Done;
+  }
+  const S &k = cmd.keys[0];
+  Entry *cur = find(k);
+  S v = cur ? cur->value : "";
+  I e = cur ? cur->expiry : 0;
+  size_t before = cur ? k.size() + v.size() : 0;
+  if (op == "GET")
+    return reply = cur ? v : "(nil)", Outcome::Done;
+  if (op == "TTL")
+    return reply = !cur ? "-2" : e ? to_string(e - now) : "-1", Outcome::Done;
+  S out = "OK";
+  if (op == "SET") {
+    v = cmd.arg;
+    e = 0;
+  } else if (op == "DEL") {
+    if (!before)
+      return reply = "0", Outcome::Done;
+    v.clear();
+    out = "1";
+  } else if (op == "EXPIRE") {
+    I seconds;
+    if (!number(cmd.arg, seconds) || seconds < 0 ||
+        seconds > numeric_limits<I>::max() - now)
+      return reply = "ERR ttl", Outcome::Done;
+    if (!before)
+      return reply = "0", Outcome::Done;
+    e = now + seconds;
+    if (!seconds)
+      v.clear();
+    out = "1";
+  } else if (op == "INCR") {
+    I n = 0;
+    if (before && !number(v, n))
+      return reply = "ERR type", Outcome::Done;
+    if (n == numeric_limits<I>::max())
+      return reply = "ERR overflow", Outcome::Done;
+    out = v = to_string(n + 1);
+  } else {
+    return reply = "ERR syntax", Outcome::Done;
+  }
+
+  auto g = lockLog();
+  if (failed)
+    return reply = "ERR storage", Outcome::Done;
+  size_t after = v.empty() ? 0 : k.size() + v.size();
+  vector<Mutation> evicted;
+  if (used - before + after > limit) {
+    if (opt.evict == Evict::Reject || after <= before)
+      return reply = "ERR capacity", Outcome::Done;
+    if (!allShards)
+      return Outcome::NeedEviction;
+    // The key being written is excluded; its old bytes are released first.
+    used -= before;
+    bool ok = evictFor(after, k, evicted);
+    used += before;
+    if (!ok)
+      return reply = "ERR capacity", Outcome::Done;
+  }
+  Mutation mu{v.empty(), k, v, e};
+  uint64_t lsn = 0;
+  if (log) {
+    for (auto &ev : evicted)
+      if (!(lsn = log->append(ev)))
+        break;
+    if (evicted.empty() || lsn)
+      lsn = log->append(mu);
+    if (!lsn || (opt.mode == Durability::Sync && !log->syncSerial())) {
+      failed = true;
+      return reply = "ERR storage", Outcome::Done;
+    }
+  }
+  used = used - before + after;
+  auto apply = [&] {
+    auto &m = shards[shard(k)].data;
+    if (v.empty())
+      m.erase(k);
+    else
+      m[k] = Entry{v, e, track ? ++tick : 0, cur ? cur->hits : 0};
+  };
+  if (opt.mode != Durability::Group) {
+    apply();
+    return reply = out, Outcome::Done;
+  }
+  // Group commit: release the log lock so writers on other shards can append
+  // and share one fdatasync; keep this key's shard locked until it is durable
+  // so no reader can see a value that might not survive a crash.
+  g.unlock();
+  if (!log->waitDurable(lsn)) {
+    auto g2 = lockLog();
+    failed = true;
+    return reply = "ERR storage", Outcome::Done;
+  }
+  apply();
+  return reply = out, Outcome::Done;
 }
+
 void Store::clean() {
   for (auto &sh : shards) {
-    lock_guard guard(sh.lock);
+    auto guard = timedLock(sh.lock, shardWaitNs, shardContended);
     auto &m = sh.data;
     size_t count = min<size_t>(64, m.bucket_count());
     while (count--) {
       sh.cursor %= m.bucket_count();
       vector<S> expired;
+      I now = clock();
       for (auto it = m.begin(sh.cursor); it != m.end(sh.cursor); ++it)
-        if (it->second.expiry && it->second.expiry <= clock())
+        if (it->second.expiry && it->second.expiry <= now)
           expired.push_back(it->first);
       ++sh.cursor;
       if (!expired.empty()) {
-        lock_guard g(loglock);
+        auto g = lockLog();
         for (auto &key : expired) {
           used -= key.size() + m.at(key).value.size();
           m.erase(key);
@@ -159,109 +314,88 @@ void Store::clean() {
     }
   }
 }
-S Store::run(S request) {
-  if (request.size() > 65536 || request.find(char(0)) != S::npos)
-    return "ERR frame";
-  istringstream input(request);
-  S op, k, x;
-  input >> op;
-  vector<S> keys;
-  set<size_t> order;
-  while (input >> k) {
-    keys.push_back(k);
-    order.insert(shard(k));
-    if (op != "MGET")
-      break;
-  }
-  if (keys.empty())
-    return "ERR syntax";
-  if (op == "SET" || op == "EXPIRE") {
-    if (!(input >> x))
-      return "ERR syntax";
-  }
-  S extra;
-  if (input >> extra)
-    return "ERR syntax";
-  vector<unique_lock<mutex>> locks;
-  for (auto i : order)
-    locks.emplace_back(shards[i].lock);
-  I now = clock();
-  auto get = [&](const S &key) -> Entry {
-    auto &m = shards[shard(key)].data;
-    auto it = m.find(key);
-    if (it == m.end())
-      return {};
-    if (it->second.expiry && it->second.expiry <= now) {
-      lock_guard g(loglock);
-      used -= key.size() + it->second.value.size();
-      m.erase(it);
-      return {};
+
+S Store::snapshot() {
+  if (!log)
+    return "ERR memory";
+  lock_guard c(compactMu);
+  uint64_t cut;
+  int64_t gen;
+  {
+    auto g = lockLog();
+    if (failed)
+      return "ERR storage";
+    gen = log->rotate();
+    if (gen < 0) {
+      failed = true;
+      return "ERR storage";
     }
-    return it->second;
+    if (gen == 0)
+      return "ERR snapshot";
+    cut = log->lastLsn();
+  }
+  // Fuzzy snapshot: shards are copied one at a time without the log lock, so
+  // writes continue. Every record after `cut` is in the new segment and holds
+  // the key's full resolved state, so replaying it over a copy that already
+  // includes it gives the same result. Peak extra memory is one shard.
+  size_t next = 0;
+  auto emit = [&](vector<Mutation> &batch) {
+    auto &sh = shards[next++];
+    auto guard = timedLock(sh.lock, shardWaitNs, shardContended);
+    batch.reserve(sh.data.size());
+    for (auto &[k, en] : sh.data)
+      batch.push_back(Mutation{false, k, en.value, en.expiry});
+    return next < shards.size();
   };
-  if (op == "MGET") {
-    S result;
-    for (auto &key : keys) {
-      auto e = get(key);
-      if (!result.empty())
-        result += " ";
-      result += e.value.empty() ? "(nil)" : e.value;
-      if (result.size() > 65536)
-        return "ERR output";
-    }
-    return result;
+  S err;
+  if (!log->writeSnapshot(uint64_t(gen), cut, emit, err) ||
+      !log->publish(uint64_t(gen), err))
+    return "ERR snapshot";
+  compactions++;
+  return "OK";
+}
+
+bool Store::compactionDue(uint64_t segmentBytes) const {
+  return log && segmentBytes && log->segmentBytes() >= segmentBytes;
+}
+
+size_t Store::keys() {
+  size_t n = 0;
+  for (auto &sh : shards) {
+    lock_guard g(sh.lock);
+    n += sh.data.size();
   }
-  auto [v, e] = get(k);
-  auto before = v.size() ? k.size() + v.size() : 0;
-  if (op == "GET")
-    return v.empty() ? "(nil)" : v;
-  if (op == "TTL")
-    return v.empty() ? "-2" : e ? to_string(e - now) : "-1";
-  S reply = "OK";
-  if (op == "SET") {
-    v = x;
-    e = 0;
-  } else if (op == "DEL") {
-    if (!before)
-      return "0";
-    v.clear();
-    reply = "1";
-  } else if (op == "EXPIRE") {
-    I seconds;
-    if (!number(x, seconds) || seconds < 0 ||
-        seconds > numeric_limits<I>::max() - now)
-      return "ERR ttl";
-    if (!before)
-      return "0";
-    e = now + seconds;
-    if (!seconds)
-      v.clear();
-    reply = "1";
-  } else if (op == "INCR") {
-    I n = 0;
-    if (before && !number(v, n))
-      return "ERR type";
-    if (n == numeric_limits<I>::max())
-      return "ERR overflow";
-    reply = v = to_string(n + 1);
-  } else
-    return "ERR syntax";
-  lock_guard g(loglock);
-  if (failed)
-    return "ERR storage";
-  size_t total = used - before + (v.empty() ? 0 : k.size() + v.size());
-  if (total > limit)
-    return "ERR capacity";
-  if (fd >= 0 &&
-      (!appendRecord(fd, record(k, v, e)) || (sync && fdatasync(fd)))) {
-    failed = true;
-    return "ERR storage";
+  return n;
+}
+
+S Store::stats() {
+  size_t k = keys();
+  size_t u;
+  bool f;
+  {
+    lock_guard g(loglock);
+    u = used;
+    f = failed;
   }
-  auto &m = shards[shard(k)].data;
-  if (v.empty())
-    m.erase(k);
-  else
-    m[k] = {v, e};
-  used = total;
-  return reply;
+  static const char *modes[] = {"memory", "buffered", "sync", "group"};
+  static const char *policies[] = {"reject", "lru", "lfu"};
+  S s = "shards=" + to_string(shards.size()) + " keys=" + to_string(k) +
+        " used_bytes=" + to_string(u) + " limit_bytes=" + to_string(limit) +
+        " mode=" + modes[int(opt.mode)] + " evict=" + policies[int(opt.evict)] +
+        " failed=" + (f ? "1" : "0") + " ops=" + to_string(ops.load()) +
+        " evictions=" + to_string(evictions.load()) +
+        " shard_wait_ns=" + to_string(shardWaitNs.load()) +
+        " shard_contended=" + to_string(shardContended.load()) +
+        " log_wait_ns=" + to_string(logWaitNs.load()) +
+        " log_contended=" + to_string(logContended.load());
+  if (log)
+    s += " lsn=" + to_string(log->lastLsn()) +
+         " segment=" + to_string(log->currentSegment()) +
+         " segment_bytes=" + to_string(log->segmentBytes()) +
+         " syncs=" + to_string(log->syncs.load()) +
+         " sync_ns=" + to_string(log->syncNanos.load()) +
+         " sync_max_ns=" + to_string(log->syncMaxNanos.load()) +
+         " synced_records=" + to_string(log->batched.load()) +
+         " compactions=" + to_string(compactions.load());
+  return s;
 }

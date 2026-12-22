@@ -1,0 +1,9 @@
+{"bytes_per_key": 174.9, "keys": 10000, "load_s": 0.097, "log_bytes": 568910, "recovery_log_s": 0.0072, "recovery_snapshot_s": 0.0096, "repeat": 0, "rss_empty_kib": 4320, "rss_kib": 6028, "snapshot_bytes": 568951}
+{"bytes_per_key": 158.8, "keys": 100000, "load_s": 1.215, "log_bytes": 5788910, "recovery_log_s": 0.0626, "recovery_snapshot_s": 0.052, "repeat": 0, "rss_empty_kib": 4328, "rss_kib": 19840, "snapshot_bytes": 5788951}
+{"bytes_per_key": 155.1, "keys": 1000000, "load_s": 13.087, "log_bytes": 58888910, "recovery_log_s": 0.9731, "recovery_snapshot_s": 0.5119, "repeat": 0, "rss_empty_kib": 4300, "rss_kib": 155776, "snapshot_bytes": 58888951}
+{"bytes_per_key": 174.9, "keys": 10000, "load_s": 0.118, "log_bytes": 568910, "recovery_log_s": 0.0096, "recovery_snapshot_s": 0.0072, "repeat": 1, "rss_empty_kib": 4328, "rss_kib": 6036, "snapshot_bytes": 568951}
+{"bytes_per_key": 158.8, "keys": 100000, "load_s": 1.214, "log_bytes": 5788910, "recovery_log_s": 0.1056, "recovery_snapshot_s": 0.0532, "repeat": 1, "rss_empty_kib": 4324, "rss_kib": 19832, "snapshot_bytes": 5788951}
+{"bytes_per_key": 155.1, "keys": 1000000, "load_s": 13.169, "log_bytes": 58888910, "recovery_log_s": 0.98, "recovery_snapshot_s": 0.6236, "repeat": 1, "rss_empty_kib": 4300, "rss_kib": 155780, "snapshot_bytes": 58888951}
+{"bytes_per_key": 174.9, "keys": 10000, "load_s": 0.113, "log_bytes": 568910, "recovery_log_s": 0.0074, "recovery_snapshot_s": 0.0073, "repeat": 2, "rss_empty_kib": 4336, "rss_kib": 6044, "snapshot_bytes": 568951}
+{"bytes_per_key": 158.8, "keys": 100000, "load_s": 1.316, "log_bytes": 5788910, "recovery_log_s": 0.0854, "recovery_snapshot_s": 0.0557, "repeat": 2, "rss_empty_kib": 4324, "rss_kib": 19836, "snapshot_bytes": 5788951}
+{"bytes_per_key": 155.1, "keys": 1000000, "load_s": 12.918, "log_bytes": 58888910, "recovery_log_s": 1.0332, "recovery_snapshot_s": 0.5387, "repeat": 2, "rss_empty_kib": 4336, "rss_kib": 155816, "snapshot_bytes": 58888951}

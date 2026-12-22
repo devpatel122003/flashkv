@@ -1,0 +1,1 @@
+{"clients": 10, "ops": 400000, "completed": 400000, "errors": 0, "pipeline": 1, "hot": false, "mixed": true, "elapsed_s": 53.553536, "ops_sec": 7469.2, "p50_us": 1314.4, "p95_us": 1460.7, "p99_us": 2200.3, "max_us": 9132.5, "samples": 400000, "client_cpu_s": 3.8551}
