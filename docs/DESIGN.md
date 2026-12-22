@@ -1,5 +1,53 @@
 # Design requirements and decisions
 
+## Architecture
+
+```mermaid
+flowchart LR
+  C[Clients] -->|"4-byte length + tokens,<br/>or RESP"| S["server.cpp<br/>thread per connection<br/>(--event-loop: epoll loops)"]
+  S --> P["protocol.cpp<br/>FrameDecoder / RespDecoder,<br/>parseCommand"]
+  P --> R["Store::run / runBatch<br/>lock shards once each,<br/>ascending order"]
+  R -->|reads| M[("N shards<br/>unordered_map")]
+  R -->|writes| L["log lock<br/>capacity check, append"]
+  L --> W["Log (persist.cpp)<br/>sync: fdatasync under lock<br/>group: shared fdatasync,<br/>replies wait for their LSN"]
+  W --> F[("db.log.N segments<br/>db.snap.N, db.manifest")]
+  T["maintenance thread<br/>expiry sweep, compaction"] --> M
+  T --> W
+```
+
+- **Network.** By default a thread per connection. Requests that arrive
+  together (pipelined) are parsed and run as one batch and answered with one
+  `send()`. The first byte tells a RESP client from a native one.
+- **Store.** Keys hash to shards, each an `unordered_map` behind a mutex. A
+  command locks the shards it touches once each, in ascending order, so
+  multi-key commands cannot deadlock and `MGET` sees one instant.
+- **Log.** Every write appends a record holding the key's full new state, an
+  absolute expiry, a CRC32 and a sequence number. Segments rotate; a manifest
+  names the current and previous snapshot.
+- **Compaction.** Rotate to a new segment, then copy shards one at a time
+  while writes continue. Because records hold full state, replaying the new
+  segment over the copy gives the right result either way.
+- **Recovery.** Validate the snapshot completely (fall back to the previous
+  one if damaged), replay segments checking for sequence gaps, truncate only
+  a torn tail, refuse anything else.
+- **Memory limit.** `--maxmemory` with `reject`, approximate `lru` or `lfu`
+  eviction. Evictions are logged, so they survive restarts.
+
+File format and recovery rules: [DURABILITY.md](DURABILITY.md).
+Start reading the code at [store.cpp](../store.cpp) (`Store::attempt`) and
+[persist.cpp](../persist.cpp) (`Log::recover`, `Log::waitDurable`).
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `server.cpp`, `protocol.*`, `store.*`, `persist.*` | the server, wire protocols, sharded store, log and recovery |
+| `loadgen.cpp`, `client.py` | native load generator and a small Python client |
+| `tests/` | C++ unit, model, crash and power-loss tests; Python integration tests |
+| `fuzz/` | libFuzzer targets and corpora |
+| `bench/` | benchmark runner, report generator, profiles and every raw run |
+| `docs/` | design, durability, the generated report and the demo |
+
 ## What FlashKV is for
 
 A small key/value server for one machine, built to answer two questions with
