@@ -89,6 +89,28 @@ struct Scan {
   string why;
 };
 
+// After a power cut, sectors that were written but not yet synced can read
+// back as they were before (zeros past the old end of file), even ahead of
+// later sectors that did reach the disk. A bad record at `off` is treated as
+// such a tear if, in some 512-byte sector it overlaps, every byte from the
+// record (or the sector start, if later) to the sector end or end of file is
+// zero. A completed fdatasync makes everything before it durable, so every
+// acknowledged record lies before the first such hole and truncating there
+// loses none of them. Non-zero garbage is still reported as corruption.
+bool zeroSectorTear(const string &d, size_t off, size_t end) {
+  constexpr size_t kSector = 512;
+  end = std::min(end, d.size());
+  for (size_t s = off / kSector * kSector; s < end; s += kSector) {
+    size_t stop = std::min(s + kSector, d.size());
+    bool zero = true;
+    for (size_t i = std::max(s, off); i < stop && zero; i++)
+      zero = d[i] == 0;
+    if (zero)
+      return true;
+  }
+  return false;
+}
+
 bool allZero(const string &d, size_t from) {
   for (size_t i = from; i < d.size(); i++)
     if (d[i])
@@ -428,6 +450,16 @@ void Log::recover(const Apply &apply) {
       apply(p.m);
       return true;
     });
+    if (s.end == End::Corrupt && last &&
+        (s.why == "bad header" || s.why == "checksum")) {
+      size_t end = s.stop + kRecHeader;
+      if (s.why == "checksum")
+        end += get32(&d[s.stop]);
+      if (zeroSectorTear(d, s.stop, end)) {
+        s.end = End::Torn;
+        info_.zeroSectorTear = true;
+      }
+    }
     if (s.end == End::Corrupt)
       throw runtime_error(path + ": " + s.why + " at offset " +
                           to_string(s.stop) + " (lsn " + to_string(expect) +
@@ -551,22 +583,14 @@ bool Log::waitDurable(uint64_t lsn) {
 
 int64_t Log::rotate() {
   uint64_t n = seg_ + 1;
-  int fresh;
-  try {
-    fresh = createSegment(n);
-  } catch (exception &) {
-    return 0; // still appending to the old segment
-  }
+  // Sync the old segment before the new one exists on disk: otherwise a power
+  // cut between the two could leave a torn record in a segment that is no
+  // longer the newest, which recovery must refuse.
   bool ok;
   {
     lock_guard s(syncMu_);
     timedSync(fd_, ok);
-    io_.close(fd_);
-    fd_ = fresh;
-    ++fdGen_;
   }
-  seg_ = n;
-  segBytes_ = kSegHeader;
   {
     lock_guard g(gmu_);
     if (ok)
@@ -577,6 +601,20 @@ int64_t Log::rotate() {
   }
   if (!ok)
     return -1;
+  int fresh;
+  try {
+    fresh = createSegment(n);
+  } catch (exception &) {
+    return 0; // still appending to the old segment
+  }
+  {
+    lock_guard s(syncMu_);
+    io_.close(fd_);
+    fd_ = fresh;
+    ++fdGen_;
+  }
+  seg_ = n;
+  segBytes_ = kSegHeader;
   if (hook_)
     hook_("rotated");
   return int64_t(n);
