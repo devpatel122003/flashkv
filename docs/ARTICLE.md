@@ -141,6 +141,45 @@ was held.
   strace puts most of its syscall time in `futex`, which points at mutex and
   condition-variable wakeups, but I have not measured CPU time per function.
 
+## Loosening the rule, carefully
+
+Pipelined writes were the next problem. With 16 requests in flight per
+connection, each write still waited for its own fsync, and Redis
+(`appendfsync always`) was about seven times faster on durable writes
+through the same client. Running a connection's buffered requests as one
+batch with one fsync wait helped less than I expected: 82k to 123k ops/s
+with 50 clients, and only 3.3 records per fsync. The lock counters said why.
+The batch held its shards across the fsync, so the other connections queued
+behind it.
+
+So I changed the rule I had defended above. A write now applies right away
+and stores the log sequence number (LSN) of its record in the entry, drops
+its locks, and waits for that LSN to be durable before replying. A read
+waits for the LSN of whatever it read, or the shard's newest write if the key
+is missing (it might be missing because of a delete that is not on disk yet).
+Reads of durable data wait for nothing. The guarantee is the same as before;
+the bookkeeping is what I had called too easy to get wrong. To check it I
+broke it on purpose four ways: a reader that ignores the entry's LSN, one
+that ignores a pending delete, a snapshot that does not wait, and a writer
+that replies early. A test failed each time.
+
+At depth 16 with 50 clients that took durable throughput to 497k ops/s, with
+19 records per fsync and a p99 of 6.1 ms instead of 16.5
+([figure 10](bench/index.html#pipeline)). It also fixed the one-shard case
+the old design predicted: group mode went from equal to sync mode to 3.4x
+faster. In a rerun with each server pinned to two CPUs, Redis was still
+ahead at that depth, 514k vs 378k, using one command thread
+([figure 6](bench/index.html#redis)).
+
+## Next experiment
+
+Several event loops now work (`--loops`, one `SO_REUSEPORT` socket each),
+but with 50 connections the kernel's hash spreads them unevenly between two
+loops, so throughput varied from 161k to 244k ops/s between runs
+([figure 11](bench/index.html#loops)). Handing accepted connections to the
+least-loaded loop would show whether that spread, not the loops, is the
+limit.
+
 ## Reproduce
 
 ```bash
@@ -152,11 +191,3 @@ python3 bench/run.py --shards 1 16 --clients 50 --hot 0 --mixed 1 \
   --server-arg=--fsync-delay-us --server-arg=1000
 python3 bench/report.py
 ```
-
-## Next experiment
-
-FlashKV makes each connection's pipelined writes durable one at a time, so
-with 16-deep pipelines Redis (`appendfsync always`) is about seven times
-faster on durable writes through the same client. Letting one connection's
-queued writes share an fsync, while still replying in order, is the next
-thing to try.
