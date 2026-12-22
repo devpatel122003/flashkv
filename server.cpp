@@ -180,6 +180,7 @@ static void serveBuffered(int client, Store &store, Run run) {
 // Thread-per-connection handler. RESP clients are detected by their first
 // byte. Native clients get the version 1 I/O pattern (exact reads, one
 // request at a time) with --no-pipeline-batch, and batched reads otherwise.
+// The caller closes the socket.
 static void serve(int client, Store &store, int idleMs) {
   int one = 1;
   setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -193,12 +194,10 @@ static void serve(int client, Store &store, int idleMs) {
   while (peeked < 0 && errno == EINTR);
   if (peeked == 1 && looksLikeResp(first)) {
     serveBuffered<RespDecoder>(client, store, runResp);
-    close(client);
     return;
   }
   if (g_batch) {
     serveBuffered<FrameDecoder>(client, store, runNative);
-    close(client);
     return;
   }
   uint32_t len;
@@ -215,7 +214,6 @@ static void serve(int client, Store &store, int idleMs) {
         !transfer(client, result.data(), result.size(), true))
       break;
   }
-  close(client);
 }
 
 static int runThreads(int s, Store &db, const Config &cfg) {
@@ -244,8 +242,13 @@ static int runThreads(int s, Store &db, const Config &cfg) {
     int idle = cfg.idleMs;
     thread([live, &db, c, idle] {
       serve(c, db, idle);
+      // Close under the lock, after the erase. Closing first let accept()
+      // hand the same fd number to a new client, whose insert was then undone
+      // by this erase; at shutdown that client was never woken and the server
+      // waited out its idle timeout (exit 3; seen under ThreadSanitizer).
       lock_guard g2(live->mu);
       live->clients.erase(c);
+      close(c);
       --live->count;
       live->done.notify_all();
     }).detach();
