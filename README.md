@@ -35,6 +35,7 @@ survives and the expired key stays gone.*
 - [Reproducing the benchmarks](#reproducing-the-benchmarks)
 - [Repository layout](#repository-layout)
 - [Limitations](#limitations)
+- [License](#license)
 
 ## Why this project exists
 
@@ -346,3 +347,7 @@ typed in by hand.
   absolute numbers are specific to it.
 - GitHub shows `docs/bench/index.html` as source. To serve it as a page, set
   Settings > Pages > Source to "GitHub Actions" and run the `pages` workflow.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
