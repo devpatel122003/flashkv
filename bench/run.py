@@ -106,6 +106,8 @@ def metadata(args, build):
         "repeats": args.repeats,
         "client": args.client,
         "legacy_server": args.legacy,
+        "target": args.target,
+        "redis_version": sh(["redis-server", "--version"]) if args.target == "redis" else "",
         "pipeline": args.pipeline,
         "data_version": "flashkv-log-2",
         "units": {
@@ -137,10 +139,45 @@ def command(port, text):
 
 
 LOADGEN = None
+TARGET = "flashkv"
 LEGACY = False  # version 1 binary: positional args, fixed port, no STATS
 
 
+def start_redis(port, mode, workdir):
+    persist = {
+        "memory": ["--appendonly", "no"],
+        "buffered": ["--appendonly", "yes", "--appendfsync", "no"],
+        "sync": ["--appendonly", "yes", "--appendfsync", "always"],
+        "group": ["--appendonly", "yes", "--appendfsync", "always"],
+    }[mode]
+    args = [
+        "redis-server",
+        "--port",
+        str(port),
+        "--bind",
+        "127.0.0.1",
+        "--save",
+        "",
+        "--dir",
+        workdir,
+        "--daemonize",
+        "no",
+        *persist,
+    ]
+    p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(500):
+        try:
+            with socket.create_connection(("127.0.0.1", port), 1):
+                return p
+        except OSError:
+            time.sleep(0.01)
+    p.kill()
+    raise RuntimeError("redis-server did not start")
+
+
 def start_server(build, port, shards, mode, path, extra):
+    if TARGET == "redis":
+        return start_redis(port, mode, os.path.dirname(path))
     if LEGACY:
         args = [os.path.join(build, "server"), str(shards)]
         args += [path] if mode == "sync" else []
@@ -195,10 +232,28 @@ def run_cell(args, build, cell, ops):
     with tempfile.TemporaryDirectory(prefix="flashkv-bench-") as d:
         p = start_server(build, port, shards, mode, os.path.join(d, "db"), args.server_arg)
         try:
-            with client.connect(port) as s:
-                for i in range(100):
-                    s.sendall(client.frame(f"SET {i} 0"))
-                    assert client.reply(s) == "OK"
+            if TARGET == "redis":
+                subprocess.run(
+                    [
+                        LOADGEN or os.path.join(build, "loadgen"),
+                        "--resp",
+                        "--port",
+                        str(port),
+                        "--clients",
+                        "1",
+                        "--ops",
+                        "0",
+                        "--preload",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=60,
+                )
+            else:
+                with client.connect(port) as s:
+                    for i in range(100):
+                        s.sendall(client.frame(f"SET {i} 0"))
+                        assert client.reply(s) == "OK"
             if args.warmup:
                 warm = [
                     LOADGEN or os.path.join(build, "loadgen"),
@@ -227,6 +282,7 @@ def run_cell(args, build, cell, ops):
                     "--pipeline",
                     str(args.pipeline),
                 ]
+                cmd += ["--resp"] if TARGET == "redis" else []
                 cmd += ["--hot"] if hot else []
                 cmd += ["--mixed"] if mixed else []
                 out = subprocess.run(
@@ -261,13 +317,13 @@ def run_cell(args, build, cell, ops):
                 }
             row["server_cpu_s"] = round(proc_cpu(p.pid) - cpu0, 3)
             row["rss_kib"] = proc_hwm(p.pid)
-            if not LEGACY:
+            if not LEGACY and TARGET == "flashkv":
                 row["stats"] = dict(
                     kv.split("=", 1) for kv in command(port, "STATS").split() if "=" in kv
                 )
         finally:
             stop_server(p)
-    row.update(shards=shards, mode=mode)
+    row.update(shards=shards, mode=mode, target=TARGET)
     return row
 
 
@@ -295,14 +351,16 @@ def main():
     ap.add_argument("--label", default="")
     ap.add_argument("--out", default=os.path.join(ROOT, "bench", "runs"))
     ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--target", choices=["flashkv", "redis"], default="flashkv")
     ap.add_argument(
         "--legacy",
         action="store_true",
         help="drive a version 1 server binary (port 16379, positional args)",
     )
     args = ap.parse_args()
-    global LEGACY, LOADGEN
+    global LEGACY, LOADGEN, TARGET
     LEGACY = args.legacy
+    TARGET = args.target
     LOADGEN = os.path.abspath(args.loadgen) if args.loadgen else None
     base = PROFILES.get(args.profile, PROFILES["original"])
     shards = args.shards or base[0]

@@ -137,6 +137,7 @@ struct Conn {
   FrameDecoder in;
   string out;
   size_t sent = 0;
+  uint32_t mask = EPOLLIN; // events currently registered
   chrono::steady_clock::time_point active;
 };
 
@@ -153,10 +154,13 @@ static int runEventLoop(int s, Store &db, const Config &cfg) {
     conns.erase(fd);
   };
   auto want = [&](int fd, Conn &c) {
+    uint32_t m = (c.out.size() - c.sent < kOutCap ? EPOLLIN : 0u) |
+                 (c.sent < c.out.size() ? EPOLLOUT : 0u);
+    if (m == c.mask)
+      return; // no syscall when interest is unchanged
     epoll_event e{};
     e.data.fd = fd;
-    e.events = (c.out.size() - c.sent < kOutCap ? EPOLLIN : 0u) |
-               (c.sent < c.out.size() ? EPOLLOUT : 0u);
+    e.events = c.mask = m;
     epoll_ctl(ep, EPOLL_CTL_MOD, fd, &e);
   };
   // Runs complete requests until the output cap is reached. Returns false on
@@ -192,6 +196,7 @@ static int runEventLoop(int s, Store &db, const Config &cfg) {
   };
   epoll_event events[256];
   char buf[1 << 16];
+  auto lastSweep = chrono::steady_clock::now();
   while (!stopping) {
     int n = epoll_wait(ep, events, 256, 100);
     auto now = chrono::steady_clock::now();
@@ -239,7 +244,10 @@ static int runEventLoop(int s, Store &db, const Config &cfg) {
       else
         want(fd, c);
     }
-    // Idle and slow-reader timeout.
+    // Idle and slow-reader timeout, checked at most every 100 ms.
+    if (now - lastSweep < chrono::milliseconds(100))
+      continue;
+    lastSweep = now;
     vector<int> idle;
     for (auto &[fd, c] : conns)
       if (now - c.active > chrono::milliseconds(cfg.idleMs))

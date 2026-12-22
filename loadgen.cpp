@@ -3,7 +3,7 @@
 // Python's interpreter and GIL in the measurement path.
 //
 //   loadgen --port 16379 --clients 50 --ops 10000 [--hot] [--mixed]
-//           [--pipeline 1] [--keys 100] [--seed 42] [--preload]
+//           [--pipeline 1] [--keys 100] [--seed 42] [--preload] [--resp]
 //
 // Prints one JSON object. Latency is per request: from the send of the batch
 // that carried it to the arrival of its reply.
@@ -46,9 +46,57 @@ static int dial(int port) {
   return s;
 }
 
+// --resp speaks the Redis protocol instead, so the same client and workload
+// can drive redis-server for a like-for-like comparison.
+static bool g_resp = false;
+
+static string request(const vector<string> &words) {
+  if (!g_resp) {
+    string t;
+    for (auto &w : words)
+      t += (t.empty() ? "" : " ") + w;
+    return encodeFrame(t);
+  }
+  string out = "*" + to_string(words.size()) + "\r\n";
+  for (auto &w : words)
+    out += "$" + to_string(w.size()) + "\r\n" + w + "\r\n";
+  return out;
+}
+
 struct Conn {
   int fd;
   FrameDecoder dec;
+  string rbuf;
+  size_t rpos = 0;
+  // Parses one RESP reply (+simple, -error, :integer, $bulk) from rbuf.
+  int parseResp(string &out) {
+    auto eol = rbuf.find("\r\n", rpos);
+    if (eol == string::npos)
+      return 0;
+    char t = rbuf[rpos];
+    string line = rbuf.substr(rpos + 1, eol - rpos - 1);
+    if (t == '$') {
+      long n = stol(line);
+      if (n < 0) {
+        out = "(nil)";
+        rpos = eol + 2;
+        return 1;
+      }
+      if (rbuf.size() < eol + 2 + size_t(n) + 2)
+        return 0;
+      out = rbuf.substr(eol + 2, size_t(n));
+      rpos = eol + 2 + size_t(n) + 2;
+    } else if (t == '+' || t == ':' || t == '-') {
+      out = t == '-' ? "ERR " + line : line;
+      rpos = eol + 2;
+    } else
+      return -1;
+    if (rpos > 65536) {
+      rbuf.erase(0, rpos);
+      rpos = 0;
+    }
+    return 1;
+  }
   bool sendAll(const string &d) {
     size_t off = 0;
     while (off < d.size()) {
@@ -62,6 +110,18 @@ struct Conn {
   bool recvOne(string &out) {
     char buf[1 << 16];
     for (;;) {
+      if (g_resp) {
+        int r = parseResp(out);
+        if (r < 0)
+          return false;
+        if (r > 0)
+          return true;
+        auto k = recv(fd, buf, sizeof buf, 0);
+        if (k <= 0)
+          return false;
+        rbuf.append(buf, size_t(k));
+        continue;
+      }
       auto st = dec.next(out);
       if (st == FrameDecoder::Status::Ok)
         return true;
@@ -100,6 +160,8 @@ int main(int argc, char **argv) {
       a.hot = true;
     else if (f == "--mixed")
       a.mixed = true;
+    else if (f == "--resp")
+      g_resp = true;
     else if (f == "--preload")
       a.preload = true;
     else {
@@ -108,11 +170,12 @@ int main(int argc, char **argv) {
     }
   }
   if (a.preload) {
-    Conn c{dial(a.port), {}};
+    Conn c;
+    c.fd = dial(a.port);
     string r;
     for (int i = 0; i < a.keys; i++)
-      if (!c.sendAll(encodeFrame("SET " + to_string(i) + " 0")) ||
-          !c.recvOne(r) || r != "OK") {
+      if (!c.sendAll(request({"SET", to_string(i), "0"})) || !c.recvOne(r) ||
+          r != "OK") {
         fprintf(stderr, "preload failed: %s\n", r.c_str());
         return 2;
       }
@@ -125,7 +188,8 @@ int main(int argc, char **argv) {
   vector<thread> pool;
   for (int i = 0; i < a.clients; i++)
     pool.emplace_back([&, i] {
-      Conn c{dial(a.port), {}};
+      Conn c;
+      c.fd = dial(a.port);
       // Same per-client sequence as client.py: Python's Random differs from
       // mt19937, so operations match in distribution, not request by request.
       mt19937_64 rng(a.seed + uint64_t(i));
@@ -135,7 +199,7 @@ int main(int argc, char **argv) {
       for (long n = i; n < a.ops; n += a.clients) {
         string op = a.mixed && u(rng) < 0.2 ? "INCR" : "GET";
         int k = a.hot && u(rng) < 0.9 ? 0 : key(rng);
-        reqs.push_back(encodeFrame(op + " " + to_string(k)));
+        reqs.push_back(request({op, to_string(k)}));
       }
       auto &mine = lat[size_t(i)];
       mine.reserve(reqs.size());
