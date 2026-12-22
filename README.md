@@ -35,10 +35,23 @@ cd flashkv
 cmake -S . -B build && cmake --build build -j
 ```
 
-Run the tests (unit, model-based, crash and corruption, integration):
+Run the tests (unit, model-based, crash and corruption, simulated power
+loss, integration, fuzz corpora):
 
 ```bash
 ctest --test-dir build --output-on-failure
+```
+
+Sanitizers, line coverage (91% of server and library lines when last run;
+needs `pip install gcovr`) and fuzzing (needs clang, see
+[fuzz/README.md](fuzz/README.md)):
+
+```bash
+sh sanitize.sh
+```
+
+```bash
+sh coverage.sh
 ```
 
 Run the demos. Both start their own server on a free or fixed loopback port
