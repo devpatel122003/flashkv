@@ -63,19 +63,19 @@ protocol for comparison.
 
 All numbers are medians of 5 to 7 repeated runs in alternating order on one
 4-CPU Linux VM over loopback, from raw data in [bench/runs/](bench/runs/).
-Each links to its figure in the [interactive report](docs/bench/index.html)
-(open it locally; see [Limitations](#limitations)).
+Each links to its figure in the [interactive report](https://devpatel122003.github.io/flashkv/docs/bench/)
+(charts, table views and a CSV of every run).
 
 | Question | Answer |
 |---|---|
-| Were 16 shards really slower in memory mode? | **No.** The Python benchmark client capped out near 10.5k ops/s; a native client drove the same server at about 232k, and 1 vs 16 shards stayed within run-to-run noise. ([figure 2a](docs/bench/index.html#ladder-memory)) |
-| Does sharding work at all? | **Yes.** Without the network, 4 threads did 8.47M reads/s with 16 shards vs 2.12M with 1. ([figure 9](docs/bench/index.html#inproc)) |
-| Why was durable mode worse with 16 shards? | A lock convoy: writers held their shard lock while queueing for the single log lock and its fsync. 89% of writes found the log lock taken. ([figure 2b](docs/bench/index.html#ladder-sync)) |
-| What did group commit do? | Doubled durable throughput with 16 shards, **32.8k to 65.8k ops/s**, and cut p99 from 10.0 to 6.4 ms. ([figure 3](docs/bench/index.html#e8-sync-vs-group-delay0)) |
-| Durable writes with 16 requests pipelined per connection? | **82.4k to 497k ops/s** (50 clients) after batching each connection's writes behind one fsync and releasing locks before it, with the same guarantee to readers. ([figure 10](docs/bench/index.html#pipeline)) |
-| How close to Redis? | With an fsync before every reply and no pipelining, FlashKV 85.5k vs Redis 64.8k ops/s. At pipeline depth 16, Redis still leads, 514k vs 378k (pinned to 2 CPUs; Redis uses one command thread). ([figure 6](docs/bench/index.html#redis)) |
+| Were 16 shards really slower in memory mode? | **No.** The Python benchmark client capped out near 10.5k ops/s; a native client drove the same server at about 232k, and 1 vs 16 shards stayed within run-to-run noise. ([figure 2a](https://devpatel122003.github.io/flashkv/docs/bench/#ladder-memory)) |
+| Does sharding work at all? | **Yes.** Without the network, 4 threads did 8.47M reads/s with 16 shards vs 2.12M with 1. ([figure 9](https://devpatel122003.github.io/flashkv/docs/bench/#inproc)) |
+| Why was durable mode worse with 16 shards? | A lock convoy: writers held their shard lock while queueing for the single log lock and its fsync. 89% of writes found the log lock taken. ([figure 2b](https://devpatel122003.github.io/flashkv/docs/bench/#ladder-sync)) |
+| What did group commit do? | Doubled durable throughput with 16 shards, **32.8k to 65.8k ops/s**, and cut p99 from 10.0 to 6.4 ms. ([figure 3](https://devpatel122003.github.io/flashkv/docs/bench/#e8-sync-vs-group-delay0)) |
+| Durable writes with 16 requests pipelined per connection? | **82.4k to 497k ops/s** (50 clients) after batching each connection's writes behind one fsync and releasing locks before it, with the same guarantee to readers. ([figure 10](https://devpatel122003.github.io/flashkv/docs/bench/#pipeline)) |
+| How close to Redis? | With an fsync before every reply and no pipelining, FlashKV 85.5k vs Redis 64.8k ops/s. At pipeline depth 16, Redis still leads, 514k vs 378k (pinned to 2 CPUs; Redis uses one command thread). ([figure 6](https://devpatel122003.github.io/flashkv/docs/bench/#redis)) |
 | Does data survive crashes? | Every acknowledged write survived `kill -9` tests, crash points injected at each compaction step, and **7,988 simulated power-loss disks** (0 lost, 0 refused to start). |
-| Recovery time? | 1,000,000 keys in about 1.03 s from the log, 0.54 s from a snapshot; about 155 bytes of memory per key. ([figure 7](docs/bench/index.html#recovery)) |
+| Recovery time? | 1,000,000 keys in about 1.03 s from the log, 0.54 s from a snapshot; about 155 bytes of memory per key. ([figure 7](https://devpatel122003.github.io/flashkv/docs/bench/#recovery)) |
 
 ## What the investigation found
 
@@ -126,10 +126,10 @@ fail every time.
   reached 200k (2 loops on 2 CPUs) against 215k for threads, varying from
   161k to 244k because the kernel spreads connections unevenly. A first
   attempt with one shared socket and `EPOLLEXCLUSIVE` put every connection on
-  one loop. ([figure 11](docs/bench/index.html#loops))
+  one loop. ([figure 11](https://devpatel122003.github.io/flashkv/docs/bench/#loops))
 - Letting the group-commit leader wait for more writers (`--group-wait-us`)
   only hurt on this machine's fast disk; with 1 ms fsyncs, 500 µs helped by
-  about 11%. ([figure 12](docs/bench/index.html#groupwait))
+  about 11%. ([figure 12](https://devpatel122003.github.io/flashkv/docs/bench/#groupwait))
 - Sending a reply's length and body in one `send()` instead of two made no
   measurable difference.
 
@@ -323,7 +323,7 @@ and exact command. [BENCHMARKS.md](BENCHMARKS.md) lists the command for each
 experiment; `--server-cpus` and `--client-cpus` pin both sides with
 `taskset`, and `--target redis` drives a local `redis-server` through the
 same load generator. The tables in BENCHMARKS.md and the
-[report](docs/bench/index.html) are generated from the raw runs; no number is
+[report](https://devpatel122003.github.io/flashkv/docs/bench/) are generated from the raw runs; no number is
 typed in by hand.
 
 ## Repository layout
@@ -345,8 +345,6 @@ typed in by hand.
   assume the disk honours `fdatasync`.
 - All benchmarks ran on one 4-CPU VM with client and server on the same host;
   absolute numbers are specific to it.
-- GitHub shows `docs/bench/index.html` as source. To serve it as a page, set
-  Settings > Pages > Source to "GitHub Actions" and run the `pages` workflow.
 
 ## License
 
