@@ -1,0 +1,9 @@
+{
+  "samples": 30,
+  "thread_stacks": 30,
+  "states": {
+    "sending a reply": 27,
+    "waiting for the next request (recv)": 2,
+    "event loop: epoll_wait": 1
+  }
+}

@@ -672,6 +672,78 @@ def figures():
         )
     else:
         missing.append("evict")
+
+    # 9. The store alone: threads calling Store::run directly, no sockets.
+    d, meta, rows = load("inproc")
+    if rows:
+
+        def wl(r):
+            return ("90% one key" if r["hot"] else "uniform keys") + (
+                ", 20% INCR" if r["mixed"] else ", reads"
+            )
+
+        names = [
+            "uniform keys, reads",
+            "uniform keys, 20% INCR",
+            "90% one key, reads",
+            "90% one key, 20% INCR",
+        ]
+        g = group(rows, lambda r: (r["threads"], wl(r), r["shards"]), "ops_sec")
+        w = group(rows, lambda r: (r["threads"], wl(r), r["shards"]), "shard_wait_ms")
+        data = {
+            (n, f"{sh} shard" + ("s" if sh > 1 else "")): g[(4, n, sh)]
+            for n in names
+            for sh in (1, 16)
+            if (4, n, sh) in g
+        }
+        trows = [
+            [
+                t,
+                n,
+                sh,
+                s["n"],
+                fmt(s["med"]),
+                f"{fmt(s['min'])} to {fmt(s['max'])}",
+                f"{w[(t, n, sh)]['med']:.0f}",
+            ]
+            for (t, n, sh), s in sorted(
+                g.items(), key=lambda kv: (kv[0][0], names.index(kv[0][1]), kv[0][2])
+            )
+        ]
+        figs.append(
+            (
+                "inproc",
+                "9. The store alone, without the network",
+                f"{meta.get('cpus_online', '?')} CPUs. Threads call Store::run directly in one "
+                "process, memory mode, 100 preloaded keys, requests built before timing, "
+                f"{min(r['ops'] for r in rows):,} operations per thread. The chart shows 4 threads; the table "
+                "has 1, 4 and 16. With more than one thread and no network in the way, 16 shards "
+                "beat 1 shard on every workload, most on uniform keys.",
+                hbars(
+                    "In-process throughput, 4 threads",
+                    names,
+                    ["1 shard", "16 shards"],
+                    data,
+                    " ops/s",
+                ),
+                table(
+                    [
+                        "Threads",
+                        "Workload",
+                        "Shards",
+                        "Runs",
+                        "Median ops/s",
+                        "Range",
+                        "Median lock wait ms",
+                    ],
+                    trows,
+                    "In-process store",
+                ),
+                d,
+            )
+        )
+    else:
+        missing.append("inproc")
     return figs, missing
 
 

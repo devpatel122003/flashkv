@@ -1,0 +1,14 @@
+{
+  "samples": 30,
+  "thread_stacks": 1500,
+  "states": {
+    "waiting for a shard lock": 1260,
+    "waiting for the group-commit fsync": 174,
+    "in fdatasync": 28,
+    "waiting for the next request (recv)": 26,
+    "sending a reply": 6,
+    "running a command": 2,
+    "waiting for the log lock": 2,
+    "other": 2
+  }
+}

@@ -7,7 +7,9 @@ run-to-run noise. In sync mode, 16 shards gave equal or *higher* throughput
 but consistently *worse* p99 latency, because writers queued for the single
 log lock while holding their shard locks. Group commit removed that queue:
 with 16 shards it doubled sync-mode throughput on this machine and cut p99,
-and it did nothing for 1 shard, as the design predicts.
+and it did nothing for 1 shard, as the design predicts. With the network
+taken out (threads calling the store directly), 16 shards were up to 4x
+faster than 1 with 4 threads, so the sharding itself works.
 
 Interactive version with charts, table views and a CSV of every row:
 [docs/bench/index.html](docs/bench/index.html). The tables at the bottom of
@@ -80,7 +82,8 @@ never a second writer to batch with. See [docs/DESIGN.md](docs/DESIGN.md).
 **6. Event loop (figure 5).** A single-threaded epoll prototype reached only
 about 68-70k ops/s for clients sending one request at a time, against about
 336-340k for thread-per-connection, while using 100% of one core. Stack
-samples (gdb, 25 samples) were mostly inside `send()`: on loopback, sending
+samples were mostly inside `send()` (27 of 30 in the saved profile,
+[bench/profiles/](bench/profiles/)): on loopback, sending
 runs the receiver's TCP processing in the sender's thread, so one thread
 serializes all of it. Removing a per-iteration idle sweep and redundant
 `epoll_ctl` calls did not change the result (68k before, 68k after). With
@@ -107,6 +110,36 @@ keys got in first and stayed. When the hot set moved, reject collapsed to
 0.241 while LRU held 0.897 and LFU, which has no decay, 0.806. Evicting costs
 throughput because it takes every shard lock.
 
+**10. The store alone (figure 9).** To separate the shard locks from the
+network and the client, threads called `Store::run` directly in one process
+(`bench/inproc.cpp`, same 100 keys and request mix, 5 repeats). With one
+thread, 16 shards were no faster and on uniform reads a little slower (5.78M
+vs 6.64M ops/s, ranges overlapping), since a lock nobody else wants costs the
+same either way. With 4 threads on 4 CPUs, 16 shards gave 8.47M vs 2.12M on
+uniform reads and 3.31M vs 1.10M with 20% INCR. When 90% of requests hit key
+0 the gain shrank to 2.85M vs 2.37M, because that key's shard is still one
+lock. So sharding works as intended; over TCP at these rates the store is
+simply not where the time goes.
+
+**11. Where the threads were (profiles).** Thirty gdb stack samples per
+setup, 1 ms added to every fsync, 50 clients
+([bench/profiles/](bench/profiles/README.md)). In sync mode with 16 shards,
+of 1,514 request-thread samples, 1,284 were waiting for a shard lock and 196
+for the log lock, and in 28 of the 30 samples one thread was inside
+`fdatasync`: the convoy from item 3, seen directly. With group commit the log-lock waits nearly
+vanished (196 to 2) and 174 samples were waiting for a shared fsync instead,
+but 1,260 were still waiting for shard locks. That is the cost of the
+no-dirty-reads rule (a writer keeps its shard locked until its record is
+durable), and the next thing to change if write latency matters more than
+never letting a reader see a value that is not yet on disk. With 1 shard, 1,461 of 1,500 samples waited on
+the single shard lock.
+
+**12. One `send()` per reply (negative).** Thread-per-connection sends the
+length and the body separately with `TCP_NODELAY`. Prepending the length and
+sending once made no difference that stood out from noise in three
+alternating pairs ([coalesce-test.md](bench/profiles/coalesce-test.md)), so
+the version 1 pattern stays.
+
 ## Confounders and open questions
 
 * The original host's disk speed and the other work running on it are
@@ -119,8 +152,10 @@ throughput because it takes every shard lock.
   for scheduling noise to show; the million-operation profile is the steadier
   measurement where it differs.
 * `server_cpu_s` is high in sync and group modes (more than one core at
-  50 clients). Contended mutex and condition-variable wakeups are the likely
-  cause, but this was not profiled.
+  50 clients). strace attributes 85-93% of the server's syscall time in those
+  profiles to `futex` (mutex and condition-variable waits and wakeups), which
+  fits, but strace time is not CPU time, so this is consistent with the
+  explanation rather than proof of it.
 
 ## Reproduce
 
@@ -132,7 +167,10 @@ python3 bench/run.py --profile million --repeats 3         # 48 cells, 1M ops, ~
 python3 bench/run.py --shards 1 16 --clients 50 --hot 0 --mixed 1 \
   --modes sync group --ops 20000 --repeats 5 --server-arg=--fsync-delay-us --server-arg=1000
 python3 bench/recovery.py --keys 10000 100000 1000000 --repeats 3
-./build/bench_evict 1000000 5
+python3 bench/native.py evict 1000000 5                    # in process, run dir
+python3 bench/native.py inproc 500000 5
+sh bench/profile.sh sync16 --clients 50 --ops 60000 --mixed -- \
+  --shards 16 --mode sync --path "$(mktemp -d)/db" --fsync-delay-us 1000
 python3 bench/report.py                                    # regenerate tables and explorer
 ```
 
@@ -259,10 +297,34 @@ Raw: [bench/runs/20261222-020146-lab48-10k-native](bench/runs/20261222-020146-la
 
 ### 4. All 48 cells, 1,000,000 ops per run
 
-Native client, current server, uniform keys with 20% INCR shown in the chart; every cell in the table. 3 repeats per cell.
+Native client, current server, uniform keys with 20% INCR shown in the chart; every cell in the table. One run per cell (stopped after repeat 0, see the run's NOTE.md).
 
 | Cell | Runs | 1 shard ops/s | 16 shards ops/s | 16/1 | Ranges overlap | 1 shard p99 us | 16 shards p99 us |
 |---|---|---|---|---|---|---|---|
+| 1 clients, hot, 20% INCR, memory | 1 | 28.6k | 33.8k | 1.18 | no | 72 | 49 |
+| 1 clients, hot, 20% INCR, sync | 1 | 16.1k | 20.7k | 1.28 | no | 334 | 217 |
+| 1 clients, hot, reads, memory | 1 | 28.5k | 33.8k | 1.19 | no | 69 | 49 |
+| 1 clients, hot, reads, sync | 1 | 29.8k | 34.0k | 1.14 | no | 63 | 49 |
+| 1 clients, uniform, 20% INCR, memory | 1 | 29.5k | 30.4k | 1.03 | no | 70 | 64 |
+| 1 clients, uniform, 20% INCR, sync | 1 | 15.1k | 19.9k | 1.32 | no | 379 | 231 |
+| 1 clients, uniform, reads, memory | 1 | 29.3k | 32.5k | 1.11 | no | 68 | 53 |
+| 1 clients, uniform, reads, sync | 1 | 29.0k | 32.9k | 1.13 | no | 67 | 52 |
+| 10 clients, hot, 20% INCR, memory | 1 | 206k | 281k | 1.37 | no | 136 | 93 |
+| 10 clients, hot, 20% INCR, sync | 1 | 31.2k | 37.8k | 1.21 | no | 1203 | 840 |
+| 10 clients, hot, reads, memory | 1 | 335k | 513k | 1.53 | no | 70 | 42 |
+| 10 clients, hot, reads, sync | 1 | 258k | 478k | 1.85 | no | 102 | 46 |
+| 10 clients, uniform, 20% INCR, memory | 1 | 215k | 489k | 2.27 | no | 121 | 45 |
+| 10 clients, uniform, 20% INCR, sync | 1 | 30.8k | 46.4k | 1.51 | no | 1196 | 1095 |
+| 10 clients, uniform, reads, memory | 1 | 240k | 466k | 1.94 | no | 126 | 48 |
+| 10 clients, uniform, reads, sync | 1 | 240k | 473k | 1.97 | no | 125 | 44 |
+| 50 clients, hot, 20% INCR, memory | 1 | 315k | 316k | 1.00 | no | 414 | 397 |
+| 50 clients, hot, 20% INCR, sync | 1 | 35.3k | 38.9k | 1.10 | no | 4333 | 4091 |
+| 50 clients, hot, reads, memory | 1 | 475k | 481k | 1.01 | no | 232 | 217 |
+| 50 clients, hot, reads, sync | 1 | 457k | 474k | 1.04 | no | 234 | 214 |
+| 50 clients, uniform, 20% INCR, memory | 1 | 275k | 470k | 1.71 | no | 488 | 210 |
+| 50 clients, uniform, 20% INCR, sync | 1 | 35.0k | 45.3k | 1.29 | no | 4471 | 6993 |
+| 50 clients, uniform, reads, memory | 1 | 466k | 472k | 1.01 | no | 254 | 220 |
+| 50 clients, uniform, reads, sync | 1 | 340k | 476k | 1.40 | no | 412 | 211 |
 
 Raw: [bench/runs/20261222-021637-lab48-1M-native](bench/runs/20261222-021637-lab48-1M-native)
 
@@ -335,5 +397,38 @@ In process, 16 shards, cap = 20% of 10,000 keys, GET then SET on miss, 1,000,000
 | Zipf 0.99 | reject | 5 | 0.758 | 2,878k |
 
 Raw: [bench/runs/20261222-021502-evict](bench/runs/20261222-021502-evict)
+
+### 9. The store alone, without the network
+
+4 CPUs. Threads call Store::run directly in one process, memory mode, 100 preloaded keys, requests built before timing, 500,000 operations per thread. The chart shows 4 threads; the table has 1, 4 and 16. With more than one thread and no network in the way, 16 shards beat 1 shard on every workload, most on uniform keys.
+
+| Threads | Workload | Shards | Runs | Median ops/s | Range | Median lock wait ms |
+|---|---|---|---|---|---|---|
+| 1 | uniform keys, reads | 1 | 5 | 6,642k | 5,973k to 6,888k | 0 |
+| 1 | uniform keys, reads | 16 | 5 | 5,777k | 4,989k to 6,086k | 0 |
+| 1 | uniform keys, 20% INCR | 1 | 5 | 5,156k | 4,835k to 5,785k | 0 |
+| 1 | uniform keys, 20% INCR | 16 | 5 | 5,299k | 4,496k to 5,412k | 0 |
+| 1 | 90% one key, reads | 1 | 5 | 6,481k | 6,095k to 7,071k | 0 |
+| 1 | 90% one key, reads | 16 | 5 | 6,331k | 5,921k to 7,354k | 0 |
+| 1 | 90% one key, 20% INCR | 1 | 5 | 5,817k | 5,111k to 6,258k | 0 |
+| 1 | 90% one key, 20% INCR | 16 | 5 | 5,372k | 4,997k to 6,123k | 0 |
+| 4 | uniform keys, reads | 1 | 5 | 2,118k | 1,755k to 2,245k | 1605 |
+| 4 | uniform keys, reads | 16 | 5 | 8,474k | 7,750k to 8,816k | 115 |
+| 4 | uniform keys, 20% INCR | 1 | 5 | 1,102k | 1,058k to 1,196k | 3273 |
+| 4 | uniform keys, 20% INCR | 16 | 5 | 3,308k | 3,132k to 3,441k | 682 |
+| 4 | 90% one key, reads | 1 | 5 | 2,374k | 2,339k to 2,570k | 1385 |
+| 4 | 90% one key, reads | 16 | 5 | 2,848k | 2,674k to 2,902k | 1091 |
+| 4 | 90% one key, 20% INCR | 1 | 5 | 1,272k | 1,186k to 1,358k | 2926 |
+| 4 | 90% one key, 20% INCR | 16 | 5 | 1,513k | 1,478k to 1,576k | 2321 |
+| 16 | uniform keys, reads | 1 | 5 | 2,080k | 1,933k to 2,432k | 49910 |
+| 16 | uniform keys, reads | 16 | 5 | 8,810k | 8,595k to 9,007k | 10086 |
+| 16 | uniform keys, 20% INCR | 1 | 5 | 1,431k | 1,370k to 1,525k | 71697 |
+| 16 | uniform keys, 20% INCR | 16 | 5 | 3,336k | 3,303k to 3,448k | 28100 |
+| 16 | 90% one key, reads | 1 | 5 | 2,309k | 2,064k to 2,517k | 44120 |
+| 16 | 90% one key, reads | 16 | 5 | 2,704k | 2,297k to 2,856k | 38104 |
+| 16 | 90% one key, 20% INCR | 1 | 5 | 1,630k | 1,565k to 1,783k | 63381 |
+| 16 | 90% one key, 20% INCR | 16 | 5 | 1,961k | 1,780k to 2,049k | 51805 |
+
+Raw: [bench/runs/20261222-023352-inproc](bench/runs/20261222-023352-inproc)
 
 <!-- generated:end -->

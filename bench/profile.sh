@@ -5,7 +5,7 @@
 # Example:
 #   sh bench/profile.sh sync16 --clients 50 --ops 400000 --mixed -- \
 #      --shards 16 --mode sync --path /tmp/x/db
-# Writes bench/profiles/<label>/{strace.txt,stacks.txt,top-frames.txt,loadgen.json}
+# Writes bench/profiles/<label>/{strace.txt,stacks.txt.gz,states.json,loadgen.json}
 set -eu
 label=$1; shift
 lg=""; while [ "$1" != "--" ]; do lg="$lg $1"; shift; done; shift
@@ -33,8 +33,7 @@ for i in $(seq 1 30); do
   sleep 0.05
 done
 wait $lgp || true
-# Innermost FlashKV frame per thread sample: where each thread was.
-awk '/^Thread/{t=1;next} t && /(timedLock|lockLog|waitDurable|timedSync|fdatasync|serve|transfer|attempt|recv|send|runEventLoop|futex|clean)/{
-  match($0,/ in [^ ]+/); f=substr($0,RSTART+4,RLENGTH-4); if(f=="")f=$2; print f; t=0}' "$out/stacks.txt" \
-  | sort | uniq -c | sort -rn > "$out/top-frames.txt"
+# What each request thread was doing in each sample (see bench/stacks.py).
+python3 bench/stacks.py "$out/stacks.txt" > "$out/states.json"
+gzip -f "$out/stacks.txt"
 echo "$out"

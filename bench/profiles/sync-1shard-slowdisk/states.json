@@ -1,0 +1,11 @@
+{
+  "samples": 30,
+  "thread_stacks": 1500,
+  "states": {
+    "waiting for a shard lock": 1461,
+    "in fdatasync": 30,
+    "waiting for the next request (recv)": 5,
+    "sending a reply": 3,
+    "other": 1
+  }
+}
