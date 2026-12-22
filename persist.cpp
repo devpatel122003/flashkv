@@ -374,6 +374,7 @@ void Log::recover(const Apply &apply) {
         !publish(1, err))
       throw runtime_error("initialize: " + err);
     info_.manifestGen = info_.snapshotGen = 1;
+    info_.created = true;
     info_.snapshotEntries = imported.size();
     info_.segments = 1;
     return;

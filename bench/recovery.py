@@ -110,7 +110,8 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "bench", "runs"))
     ap.add_argument("--label", default="recovery")
     args = ap.parse_args()
-    args.seed, args.warmup, args.client, args.pipeline, args.legacy = 0, 0, "python", 2000, False
+    args.seed, args.warmup, args.client, args.pipeline = 0, 0, "python", 2000
+    args.legacy, args.target = False, "flashkv"
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     out = os.path.join(args.out, f"{stamp}-{args.label}")
     os.makedirs(out)

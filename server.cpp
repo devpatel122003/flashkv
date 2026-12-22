@@ -349,7 +349,10 @@ int main(int argc, char **argv) {
     cerr << "flashkv: recovery failed: " << e.what() << "\n";
     return 1;
   }
-  if (auto r = db->recovery())
+  auto r = db->recovery();
+  if (r && r->created && !r->importedLegacy)
+    cerr << "flashkv: initialized a new store at " << cfg.store.path << "\n";
+  else if (r)
     cerr << "flashkv: recovered generation " << r->snapshotGen << " ("
          << r->snapshotEntries << " snapshot entries, " << r->records
          << " log records, " << r->segments << " segments"

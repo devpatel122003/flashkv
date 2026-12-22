@@ -237,7 +237,7 @@ class Lifecycle(unittest.TestCase):
                 acked = 0 if mode == "sync" else int(srv.call("GET c"))
                 stop = threading.Event()
 
-                def writer(srv=srv):
+                def writer(srv=srv, stop=stop):
                     nonlocal acked
                     with srv.connect() as s:
                         while not stop.is_set():
