@@ -1,0 +1,10 @@
+SET a 1¼¼
+EXPIRE a 922355807
+IFCR x@¼¼´¼PIßb
+TTL a
+T
+T a
+TTL a
+CxT a
+TTL a
+INCR- a
