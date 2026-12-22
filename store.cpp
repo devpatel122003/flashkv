@@ -80,7 +80,7 @@ void Store::applyRecovered(const Mutation &m) {
     map.erase(it);
   }
   if (!m.del && !m.value.empty() && (!m.expiry || m.expiry > clock())) {
-    map[m.key] = Entry{m.value, m.expiry, ++tick, 0};
+    map[m.key] = Entry{m.value, m.expiry, uint32_t(++tick), 0};
     used += m.key.size() + m.value.size();
   }
 }
@@ -108,6 +108,12 @@ S Store::run(S request) {
   return reply;
 }
 
+static_assert(sizeof(std::string) != 32 || sizeof(Store::Entry) == 56,
+              "Entry grew: check memory per key (see BENCHMARKS.md)");
+
+// a was touched before b, for 32-bit logical clocks that may wrap.
+static bool older(uint32_t a, uint32_t b) { return int32_t(a - b) < 0; }
+
 // Picks a victim among a few random entries (approximate LRU/LFU, as in
 // Redis). Caller holds every shard lock and the log lock.
 bool Store::evictFor(size_t need, const S &keep, vector<Mutation> &evicted) {
@@ -129,8 +135,8 @@ bool Store::evictFor(size_t need, const S &keep, vector<Mutation> &evicted) {
         auto worse = [&](const Entry &a, const Entry &c) {
           return opt.evict == Evict::Lfu
                      ? (a.hits != c.hits ? a.hits < c.hits
-                                         : a.touched < c.touched)
-                     : a.touched < c.touched;
+                                         : older(a.touched, c.touched))
+                     : older(a.touched, c.touched);
         };
         if (!best || worse(it->second, victim->second)) {
           best = &sh;
@@ -215,7 +221,7 @@ Store::Outcome Store::execute(const Command &cmd, bool allShards, S &reply,
       return nullptr;
     }
     if (track) {
-      it->second.touched = ++tick;
+      it->second.touched = uint32_t(++tick);
       if (it->second.hits < UINT32_MAX)
         it->second.hits++;
     }
@@ -311,7 +317,8 @@ Store::Outcome Store::execute(const Command &cmd, bool allShards, S &reply,
   if (v.empty())
     sh.data.erase(k);
   else
-    sh.data[k] = Entry{v, e, track ? ++tick : 0, cur ? cur->hits : 0, lsn};
+    sh.data[k] =
+        Entry{v, e, track ? uint32_t(++tick) : 0, cur ? cur->hits : 0, lsn};
   sh.lastLsn = max(sh.lastLsn, lsn);
   waitFor = max(waitFor, lsn); // in group mode, reply once this is durable
   return reply = out, Outcome::Done;

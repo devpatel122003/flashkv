@@ -40,9 +40,13 @@ struct Store {
   struct Entry {
     S value;
     I expiry = 0;
-    uint64_t touched = 0; // logical access time (LRU)
-    uint32_t hits = 0;    // access count (LFU)
-    uint64_t lsn = 0;     // log record of the last write (0: recovered)
+    // 32-bit logical access time for LRU, compared with wraparound-safe
+    // subtraction (approximate LRU only needs recent order). Paired with the
+    // 32-bit hit count this keeps a map node at 104 bytes, one malloc size
+    // class (112) below the 128 it needed with a 64-bit clock.
+    uint32_t touched = 0;
+    uint32_t hits = 0; // access count (LFU)
+    uint64_t lsn = 0;  // log record of the last write (0: recovered)
   };
   struct Shard {
     size_t cursor = 0;
