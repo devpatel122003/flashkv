@@ -43,7 +43,12 @@ jobs:
       - name: Benchmark smoke test
         run: |
           python bench/run.py --profile smoke --out "$RUNNER_TEMP/runs"
-          ./build/bench_evict 20000 1
+          python bench/native.py evict 20000 1 --out "$RUNNER_TEMP/runs"
+          python bench/native.py inproc 2000 1 --out "$RUNNER_TEMP/runs"
+      - name: Committed report matches the committed runs
+        run: |
+          python bench/report.py
+          git diff --exit-code -- BENCHMARKS.md docs/bench
       - uses: actions/upload-artifact@v4
         if: always()
         with:
