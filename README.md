@@ -18,7 +18,6 @@ restart. The counter survives and the expired key stays gone.*
 
 Take one write from [the client examples](docs/USAGE.md) and identify when its acknowledgement is sent in [the recovery policy](docs/DURABILITY.md). Then choose a matching failure case in [the testing guide](docs/TESTING.md). A clean restart exercises log replay. A process kill also exercises interrupted writes. Neither simulates losing the operating system’s page cache.
 
-
 ## Why
 
 Sharding should let threads working on different keys stop waiting for each
@@ -65,6 +64,19 @@ build/server --shards 16 --path data/db --mode group
 ```bash
 redis-cli -p 16379 SET greeting hello && redis-cli -p 16379 GET greeting
 ```
+
+## Follow a write through the server
+
+| Question | Implementation | Focused test |
+| --- | --- | --- |
+| How are incoming bytes parsed? | [Protocol](protocol.cpp) | [Protocol cases](tests/test_protocol.cpp) |
+| How does the key change in memory? | [Store](store.cpp) | [Store cases](tests/test_store.cpp) |
+| What gets written and reconstructed at restart? | [Persistence](persist.cpp) | [Persistence cases](tests/test_persist.cpp) |
+| What does a client observe across requests? | [Server](server.cpp) | [Server integration](tests/test_server.py) |
+
+For a failed restart, first determine whether the client received an acknowledgement. Next identify the configured durability policy and the last recoverable record. Keep a copy of the original data directory before reproducing a failure in a disposable copy. The [power-loss cases](tests/test_powerloss.cpp) cover a different failure boundary from closing a TCP connection.
+
+After configuring the build, `ctest --test-dir build -N` lists the registered tests without executing them. Use that list to select a case before running the complete suite.
 
 ## Documentation
 
