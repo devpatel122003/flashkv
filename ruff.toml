@@ -5,3 +5,4 @@ select = ["E", "F", "W", "B", "UP", "PL"]
 ignore = ["E402", "PLR0917", "PLR0913", "PLR0915", "PLR2004", "PLR0912", "PLW0603"]
 [lint.per-file-ignores]
 "bench/report.py" = ["E501"]  # HTML/SVG templates
+"docs/release/render_social.py" = ["E501"]  # HTML template

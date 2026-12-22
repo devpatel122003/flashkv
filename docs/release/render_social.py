@@ -21,7 +21,7 @@ for mode in ("sync", "group"):
         )
 top = max(med.values())
 bars = ""
-for i, (mode, sh) in enumerate([("sync", 1), ("sync", 16), ("group", 1), ("group", 16)]):
+for mode, sh in [("sync", 1), ("sync", 16), ("group", 1), ("group", 16)]:
     w = 620 * med[(mode, sh)] / top
     color = "#257de0" if sh == 1 else "#f47230"
     bars += (

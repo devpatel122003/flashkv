@@ -436,8 +436,8 @@ def figures():
             (
                 label,
                 f"4. All 48 cells, {ops} ops per run",
-                f"Native client, current server, uniform keys with 20% INCR shown in the chart; "
-                f"every cell in the table. "
+                "Native client, current server, uniform keys with 20% INCR shown in the chart; "
+                "every cell in the table. "
                 + (
                     "One run per cell (stopped after repeat 0, see the run's NOTE.md)."
                     if label == "lab48-1M-native"

@@ -30,7 +30,7 @@ jobs:
       - name: Lint and format check
         run: |
           ruff check .
-          ruff format --check bench client.py tests
+          ruff format --check bench client.py tests docs
           clang-format --dry-run --Werror *.cpp *.hpp tests/*.cpp tests/*.hpp bench/*.cpp
       - name: Build
         run: cmake -S . -B build && cmake --build build -j2
