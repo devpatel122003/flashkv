@@ -1,0 +1,2 @@
+# Development tools only; the project itself needs no Python packages.
+ruff==0.16.9
