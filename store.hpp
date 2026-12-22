@@ -40,13 +40,19 @@ struct Store {
   struct Entry {
     S value;
     I expiry = 0;
-    uint64_t touched = 0; // logical access time (LRU)
-    uint32_t hits = 0;    // access count (LFU)
+    // 32-bit logical access time for LRU, compared with wraparound-safe
+    // subtraction (approximate LRU only needs recent order). Paired with the
+    // 32-bit hit count this keeps a map node at 104 bytes, one malloc size
+    // class (112) below the 128 it needed with a 64-bit clock.
+    uint32_t touched = 0;
+    uint32_t hits = 0; // access count (LFU)
+    uint64_t lsn = 0;  // log record of the last write (0: recovered)
   };
   struct Shard {
     size_t cursor = 0;
     std::mutex lock;
     std::unordered_map<S, Entry> data;
+    uint64_t lastLsn = 0; // newest write to this shard, deletes included
   };
 
   // Original constructor: durable=true is sync mode, false is buffered.
@@ -62,8 +68,12 @@ struct Store {
   size_t shard(const S &k) const { return std::hash<S>{}(k) % shards.size(); }
   S run(S request);       // one data command
   S handle(const S &msg); // run() plus SNAPSHOT and STATS
-  void clean();           // bounded expiry sweep
-  S snapshot();           // compaction: rotate, snapshot, publish
+  // Several requests from one connection, replies in order. In group mode the
+  // whole batch waits once for an fsync covering its writes and everything it
+  // read, so its writes share one fsync and no reply reveals unsynced data.
+  std::vector<S> runBatch(const std::vector<S> &requests);
+  void clean(); // bounded expiry sweep
+  S snapshot(); // compaction: rotate, snapshot, publish
   bool compactionDue(uint64_t segmentBytes) const;
   S stats();
   size_t keys();
@@ -80,6 +90,9 @@ struct Store {
 private:
   enum class Outcome { Done, NeedEviction };
   Outcome attempt(const struct Command &cmd, bool allShards, S &reply);
+  Outcome execute(const struct Command &cmd, bool allShards, S &reply,
+                  uint64_t &waitFor);
+  bool durableBy(uint64_t lsn);
   bool evictFor(size_t need, const S &keep, std::vector<Mutation> &evicted);
   void applyRecovered(const Mutation &m);
   std::unique_lock<std::mutex> lockLog();
@@ -93,5 +106,6 @@ private:
   std::mt19937_64 rng;
   // Contention counters (nanoseconds spent waiting for a contended mutex).
   std::atomic<uint64_t> shardWaitNs{0}, shardContended{0}, logWaitNs{0},
-      logContended{0}, ops{0}, evictions{0}, compactions{0};
+      logContended{0}, ops{0}, evictions{0}, compactions{0}, batches{0},
+      batchedWrites{0};
 };

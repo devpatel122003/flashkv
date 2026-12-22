@@ -9,8 +9,8 @@ statement are named in brackets.
 | Mode | Started with | A reply of `OK`/value means | Survives process crash (kill -9) | Survives power loss |
 |---|---|---|---|---|
 | memory | no path | applied in memory | no | no |
-| buffered | `--mode buffered` or a third positional arg | record handed to the kernel with `write()` | yes | **no**, and no ordering promise across segments |
-| sync | default with a path | record written **and** `fdatasync()` returned, while holding the log lock; one fsync per write | yes | yes, if the disk honours flushes (not tested here) |
+| buffered | `--mode buffered` or a third positional arg | record handed to the kernel with `write()` | yes | **no**: recent writes can be lost, but the store still starts with a consistent earlier state (simulated, see below) |
+| sync | default with a path | record written **and** `fdatasync()` returned, while holding the log lock; one fsync per write | yes | yes, if the disk honours flushes (simulated, see below) |
 | group | `--mode group` | record written, then a shared `fdatasync()` covering it returned | yes | same as sync |
 
 * `ERR storage` means **the outcome is unknown**: the record may have reached
@@ -20,11 +20,16 @@ statement are named in brackets.
 * In sync and group modes a write is never acknowledged before its bytes are
   covered by a successful `fdatasync`. [`test_persist: ackOrdering`, checked
   with an `Io` wrapper that records written and synced byte ranges per file]
-* In group mode the writer keeps its key's shard locked until the record is
-  durable, so no other client can read a value that might not survive a crash.
-  Writers on *other* shards append while the fsync runs and share the next
-  one. With one shard there is never more than one writer in flight, so group
-  mode behaves exactly like sync mode.
+* In group mode a write is applied in memory right after its record is
+  appended, and the entry remembers the record's log sequence number (LSN).
+  The writer releases its locks and replies once that LSN is durable. A read
+  waits for the LSN of each entry it returns, or for the shard's newest LSN
+  if the key is missing, so no client reads a value or an absence that a
+  crash could undo. A snapshot waits for the newest LSN it copied before it
+  is published. If the covering fsync fails, waiting reads also get
+  `ERR storage`. [`test_persist: pipelineBatch`, mutation-checked]
+* Pipelined requests on one connection run as one batch: their records share
+  the batch's fsync wait instead of each waiting in turn.
 * Group commit caps: `--group-wait-us N` (default 0) lets the leader wait up
   to N microseconds for more writers, and `--group-batch N` (default 0, no
   cap) wakes it early once N writers are waiting. Both defaults mean "sync as
@@ -35,9 +40,28 @@ statement are named in brackets.
 
 What the tests do and do not cover: crash tests stop the process (`kill -9`
 in `tests/test_server.py`, or an exception at a named compaction step in
-`tests/test_persist.cpp`). Data that reached the kernel survives these. Nothing
-here simulates power loss, lost page-cache writes or a disk that lies about
-flushes, so the power-loss column is a design intent, not a tested claim.
+`tests/test_persist.cpp`). Data that reached the kernel survives these.
+
+Power loss is **simulated**, not tested on hardware
+(`tests/test_powerloss.cpp`). A recording `Io` tracks which file bytes were
+covered by an fsync and which directory changes were covered by a directory
+fsync. At every file-system call during a workload with compaction, it builds
+four disks a power cut could leave (nothing unsynced survives; everything
+does; two random mixes where any prefix of the unsynced directory changes
+survives and each unsynced 512-byte sector is either written or still zero)
+and recovers each with the real code. In about 8,000 such disks across sync,
+group and buffered modes, recovery always started, and in sync and group mode
+it never lost an acknowledged write. The model assumes the disk honours
+flushes, metadata changes are committed in order, and unwritten sectors read
+as zeros rather than stale data (true of ext4 with `data=ordered`). It does not
+cover a disk that lies about flushes or corrupts synced data.
+
+The simulation found two real problems, both fixed: rotation created the new
+segment before syncing the old one, so a cut in between could leave a torn
+record in an older segment (refused at startup); and a cut could leave zeroed
+sectors inside the unsynced tail, which the strict policy refused as
+corruption. Putting either bug back, or faking `fdatasync`, makes the test
+fail.
 
 ## Files
 
@@ -87,12 +111,22 @@ manifest : "FKVMAN2\0" | u64 gen | u64 prev | u32 crc
    * **Torn tail** (allowed only at the end of the newest segment): a record
      header or body cut short by end of file, or an all-zero tail. It is
      truncated and logged; the server continues. [`tornTail`, every cut point]
-   * **Anything else** (bad length/inverse, checksum mismatch in a complete
-     record, LSN gap, missing segment, incomplete record before a later
+   * **Zero-sector tear** (newest segment only): a bad record that overlaps a
+     512-byte sector which reads as zeros from the record (or the sector
+     start) to the sector end or end of file. A power cut can leave unsynced
+     sectors like this even ahead of later sectors that did reach the disk.
+     Everything from that record on is truncated and the startup message
+     says so. This is safe because a completed `fdatasync` makes every byte
+     before it durable, so all acknowledged records lie before the first such
+     hole. The risk accepted: a disk that zeroes an already-synced sector in
+     the newest segment would lose those writes silently instead of refusing.
+     [`zeroTear`, `test_powerloss`]
+   * **Anything else** (bad length/inverse or checksum mismatch with non-zero
+     damage, LSN gap, missing segment, incomplete record before a later
      segment) refuses to start with the file, offset and LSN. This includes a
      damaged *final* record: in sync mode it may already have been
      acknowledged, so dropping it silently would break the guarantee above.
-     [`interiorCorruption`]
+     [`interiorCorruption`, `zeroTear`]
 5. Remove `*.tmp`, orphan snapshots and anything older than P.
 
 ## Compaction (SNAPSHOT and background)
@@ -102,8 +136,9 @@ manifest : "FKVMAN2\0" | u64 gen | u64 prev | u32 crc
 step is a crash point covered by `compactionCrashPoints`, which also writes
 between steps to show those writes survive.
 
-1. Under the log lock: create segment G+1, fsync it and the directory, fsync
-   the old segment, switch. The cut LSN is the last record of the old segment.
+1. Under the log lock: fsync the old segment, then create segment G+1, fsync
+   it and the directory, switch. (The old segment is synced first so a power
+   cut can never leave a torn record in a segment that is no longer newest.) The cut LSN is the last record of the old segment.
    (`rotated`)
 2. Copy shards one at a time, each under its own lock only, and write
    `db.snap.G+1.tmp`, then fsync. Writers keep going during the copy.
@@ -122,7 +157,8 @@ was at the cut. Peak extra memory is one shard's entries.
 
 ## Known gaps
 
-* No power-loss or fault-injecting filesystem tests.
+* Power loss is simulated in-process, not tested on real hardware or with a
+  fault-injecting file system (for example LazyFS or dm-log-writes).
 * Recovery reads each file fully into memory.
 * LRU/LFU metadata is not persisted; after restart every key starts equal.
 * No replication.

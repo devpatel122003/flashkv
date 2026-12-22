@@ -1,0 +1,54 @@
+# Publishes the benchmark explorer (docs/bench/) and the raw runs it links to
+# with GitHub Pages.
+#
+# Needs a one-time repository setting: Settings > Pages > Source: GitHub
+# Actions. Until then, run it by hand (Actions > pages > Run workflow) once
+# Pages is on, or set the repository variable PAGES_ENABLED to true so every
+# push to main that changes the explorer or the runs republishes it.
+name: pages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["docs/bench/**", "bench/runs/**", "bench/v1/**", ".github/workflows/pages.yml"]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || vars.PAGES_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble site
+        # Keep the repository layout so the explorer's relative links to
+        # ../../bench/runs/<run>/results.jsonl resolve.
+        run: |
+          mkdir -p _site/docs _site/bench
+          cp -r docs/bench _site/docs/bench
+          cp -r bench/runs _site/bench/runs
+          cp -r bench/v1 _site/bench/v1
+          cat > _site/index.html <<'EOF'
+          <!doctype html><meta charset="utf-8">
+          <meta http-equiv="refresh" content="0; url=docs/bench/">
+          <title>FlashKV benchmark explorer</title>
+          <a href="docs/bench/">FlashKV benchmark explorer</a>
+          EOF
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4

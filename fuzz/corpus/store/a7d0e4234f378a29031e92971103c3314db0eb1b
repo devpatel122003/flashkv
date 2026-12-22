@@ -1,0 +1,8 @@
+ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ
+INCR aM a 5
+EXPIRE a -1
+TI¼¼¼¼¼yyy a
+I^CR aM a 0
+EXPIRE a -1
+TI¼¼¼¼¼ÓÓzzz
+GEb

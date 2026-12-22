@@ -1,7 +1,7 @@
 // Recovery, corruption handling, compaction crash points and disk errors.
 // "Crash" here means the process stops at a named point (an exception from
 // the crash hook, then the Store is dropped). These tests cover process
-// crashes; they do not simulate power loss or lost page-cache writes.
+// crashes; power loss is simulated separately in test_powerloss.cpp.
 #include "store.hpp"
 #include "tests/check.hpp"
 #include <atomic>
@@ -39,6 +39,7 @@ struct Crash {
 struct FaultyIo : Io {
   mutex mu;
   map<int, uint64_t> fileOf;               // fd -> file id
+  map<uint64_t, string> pathOf;            // file id -> path
   map<uint64_t, uint64_t> written, synced; // file id -> bytes
   uint64_t nextFile = 0;
   map<string, int> failAt; // kind -> call number (1-based) that fails
@@ -93,6 +94,7 @@ struct FaultyIo : Io {
       struct stat st;
       uint64_t id = ++nextFile;
       fileOf[fd] = id;
+      pathOf[id] = p;
       written[id] = synced[id] = fstat(fd, &st) == 0 ? uint64_t(st.st_size) : 0;
     }
     return fd;
@@ -182,7 +184,49 @@ static void tornTail() {
 }
 
 // Damage to a complete record is never silently skipped, even the last one:
-// a synced write may already have been acknowledged.
+// a synced write may already have been acknowledged. The one exception is
+// zeroTear() below: zero-filled sectors at the end of the newest segment.
+// A power cut can leave unsynced sectors zero even ahead of later sectors
+// that did reach the disk. A bad record in the newest segment that overlaps a
+// zero-filled sector is truncated (with everything after it, which cannot
+// have been acknowledged); the same record with non-zero damage still refuses.
+static void zeroTear() {
+  string d = tempDir();
+  {
+    Store db(opts(d, Durability::Sync));
+    db.run("SET a 1");
+    db.run("SET b " + string(1500, 'x')); // spans several 512-byte sectors
+    db.run("SET c 3");
+  }
+  string log = d + "/db.log.1", good = slurp(log);
+  CHECK(good.size() > 1536);
+  for (int kind = 0; kind < 3; kind++) {
+    string bad = good;
+    if (kind == 0) // a whole sector inside b reads back as zeros
+      fill(bad.begin() + 512, bad.begin() + 1024, '\0');
+    else if (kind == 1) // zeros from inside b to the end of the file
+      fill(bad.begin() + 600, bad.end(), '\0');
+    else // one flipped bit inside b: corruption, not a tear
+      bad[700] ^= 0x01;
+    spit(log, bad);
+    try {
+      Store db(opts(d, Durability::Sync));
+      CHECK(kind != 2);
+      CHECK_EQ(db.run("MGET a b c"), "1 (nil) (nil)");
+      CHECK(db.recovery()->truncatedTail && db.recovery()->zeroSectorTear);
+      CHECK_EQ(db.run("SET d 4"), "OK");
+    } catch (runtime_error &e) {
+      CHECK(kind == 2);
+      CHECK(string(e.what()).find("checksum") != string::npos);
+    }
+    if (kind != 2) {
+      Store db(opts(d, Durability::Sync)); // the truncation itself is durable
+      CHECK_EQ(db.run("MGET a b c d"), "1 (nil) (nil) 4");
+    }
+  }
+  fs::remove_all(d);
+}
+
 static void interiorCorruption() {
   string d = tempDir();
   {
@@ -218,9 +262,13 @@ static void interiorCorruption() {
 // A crash at each step of compaction loses nothing acknowledged, including
 // writes made after the log rotated.
 static void compactionCrashPoints() {
-  const char *points[] = {"rotated",          "snapshot-written",
-                          "snapshot-renamed", "snapshot-dir-synced",
-                          "manifest-written", "manifest-renamed",
+  const char *points[] = {"rotated",
+                          "copy-started",
+                          "snapshot-written",
+                          "snapshot-renamed",
+                          "snapshot-dir-synced",
+                          "manifest-written",
+                          "manifest-renamed",
                           "cleaned"};
   for (auto point : points) {
     for (int round = 0; round < 2; round++) {
@@ -373,7 +421,10 @@ static void diskErrors() {
       CHECK_EQ(db.run("SET b 2"), "ERR storage");
       CHECK_EQ(db.run("SET c 3"), "ERR storage");
       CHECK_EQ(db.run("GET a"), "1");
-      CHECK_EQ(db.run("GET b"), "(nil)"); // never applied in memory
+      // Sync mode never applied b in memory. Group mode applied it before the
+      // fsync, so reading it now reports the unknown outcome instead.
+      CHECK_EQ(db.run("GET b"),
+               mode == Durability::Sync ? "(nil)" : "ERR storage");
       CHECK(db.stats().find("failed=1") != string::npos);
       CHECK_EQ(db.snapshot(), "ERR storage");
     }
@@ -454,6 +505,152 @@ static void ackOrdering() {
       printf("group commit, 8 threads x 200 writes, 16 shards: %s\n",
              s.substr(s.find("syncs=")).c_str());
     }
+    fs::remove_all(d);
+  }
+}
+
+// Pipelined batches (Store::runBatch) in group mode: every reply comes after
+// an fdatasync covering the whole batch; a failed fdatasync reports ERR
+// storage for all of it and for later reads of what it touched; and no other
+// client can read a batched value before it is durable.
+static void pipelineBatch() {
+  {
+    string d = tempDir();
+    FaultyIo io;
+    Store db(opts(d, Durability::Group, nullptr, &io, 16));
+    atomic<int> early = 0;
+    vector<thread> pool;
+    for (int t = 0; t < 8; t++)
+      pool.emplace_back([&, t] {
+        for (int i = 0; i < 50; i++) {
+          vector<string> reqs;
+          for (int n = 0; n < 8; n++)
+            reqs.push_back("INCR t" + to_string(t) + "k" + to_string(n % 3));
+          reqs.push_back("GET t" + to_string(t) + "k0");
+          auto got = db.runBatch(reqs);
+          CHECK_EQ(got[0], to_string(i * 3 + 1));
+          CHECK_EQ(got[8], to_string(i * 3 + 3));
+          if (!io.ackedDurable())
+            early++;
+        }
+      });
+    for (auto &t : pool)
+      t.join();
+    CHECK(early == 0);
+    string st = db.stats();
+    CHECK(st.find("pipeline_batches=400 ") != string::npos);
+    CHECK(st.find("pipeline_batched_writes=3200") != string::npos);
+    fs::remove_all(d);
+  }
+  {
+    string d = tempDir();
+    FaultyIo io;
+    Store db(opts(d, Durability::Group, nullptr, &io));
+    // z lives in a shard the failed batch does not touch.
+    string z = "z";
+    while (db.shard(z) == db.shard("a") || db.shard(z) == db.shard("b"))
+      z += "z";
+    CHECK_EQ(db.run("SET a 1"), "OK");
+    CHECK_EQ(db.run("SET " + z + " 9"), "OK");
+    io.failAt["fdatasync"] = io.calls["fdatasync"] + 1;
+    auto got = db.runBatch({"SET a 2", "INCR a", "SET b 5", "GET a", "BOGUS"});
+    for (auto &r : got)
+      CHECK_EQ(r, "ERR storage");
+    // a and b now hold values of unknown durability: reads say so rather
+    // than reveal them. Durable data elsewhere stays readable.
+    CHECK_EQ(db.run("MGET a b"), "ERR storage");
+    CHECK_EQ(db.run("GET " + z), "9");
+    CHECK_EQ(db.run("SET c 1"), "ERR storage");
+    fs::remove_all(d);
+  }
+  {
+    // A slow disk widens the window between append and fsync.
+    struct SlowIo : FaultyIo {
+      int fdatasync(int fd) override {
+        this_thread::sleep_for(chrono::milliseconds(5));
+        return FaultyIo::fdatasync(fd);
+      }
+    } io;
+    string d = tempDir();
+    Store db(opts(d, Durability::Group, nullptr, &io, 4));
+    atomic<bool> done = false;
+    atomic<int> seen = 0, dirty = 0;
+    thread reader([&] {
+      while (!done) {
+        string v = db.run("GET x");
+        if (v == "(nil)")
+          continue;
+        // Once a value is visible, its record must already be in the synced
+        // prefix of the log (synced bytes only grow, so checking after the
+        // read is conservative).
+        uint64_t synced = 0;
+        {
+          lock_guard g(io.mu);
+          for (auto &[id, n] : io.synced)
+            if (io.pathOf[id].find("db.log.") != string::npos)
+              synced = max(synced, n);
+        }
+        string log = slurp(d + "/db.log.1").substr(0, synced);
+        seen++;
+        if (log.find(v) == string::npos)
+          dirty++;
+      }
+    });
+    for (int i = 0; i < 40; i++)
+      db.runBatch({"SET x v" + to_string(i) + "a", "SET y " + to_string(i),
+                   "SET x v" + to_string(i) + "b"});
+    done = true;
+    reader.join();
+    CHECK(seen > 0);
+    CHECK(dirty == 0);
+
+    // A pending delete: a reader must not report the key missing until the
+    // delete is on disk. Only one writer, so "durable" means every byte
+    // written to the log is synced when the reader's reply arrives.
+    for (int i = 0; i < 20; i++) {
+      CHECK_EQ(db.run("SET gone 1"), "OK");
+      atomic<bool> started = false;
+      thread writer([&] {
+        started = true;
+        CHECK_EQ(db.run("DEL gone"), "1");
+      });
+      while (!started)
+        this_thread::yield();
+      this_thread::sleep_for(chrono::milliseconds(1)); // inside the 5 ms fsync
+      string v = db.run("GET gone");
+      if (v == "(nil)") {
+        lock_guard g(io.mu);
+        for (auto &[id, n] : io.written)
+          if (io.pathOf[id].find("db.log.") != string::npos)
+            CHECK(io.synced[id] >= n);
+      }
+      writer.join();
+    }
+    fs::remove_all(d);
+  }
+  {
+    // Compaction may copy a value whose record is not yet durable; it must
+    // not publish the snapshot unless that record becomes durable. Here the
+    // fsync covering it fails, so SNAPSHOT must not report success.
+    string d = tempDir();
+    FaultyIo io;
+    Store db(opts(d, Durability::Group, nullptr, &io));
+    CHECK_EQ(db.run("SET a 1"), "OK");
+    thread writer;
+    db.crashHook = [&](const char *p) {
+      if (string(p) != "copy-started")
+        return;
+      io.failAt["fdatasync"] = io.calls["fdatasync"] + 1;
+      writer = thread([&] { CHECK_EQ(db.run("SET k v"), "ERR storage"); });
+      auto &sh = db.shards[db.shard("k")];
+      for (bool there = false; !there; this_thread::yield()) {
+        lock_guard g(sh.lock);
+        there = sh.data.count("k") > 0; // applied in memory, fsync pending
+      }
+    };
+    CHECK(db.snapshot() != "OK");
+    writer.join();
+    db.crashHook = nullptr;
     fs::remove_all(d);
   }
 }
@@ -565,6 +762,7 @@ static void legacyImport() {
 int main() {
   freshLayout();
   tornTail();
+  zeroTear();
   interiorCorruption();
   compactionCrashPoints();
   corruptSnapshotFallsBack();
@@ -572,6 +770,7 @@ int main() {
   diskErrors();
   ackOrdering();
   ackOrderingDuringRotation();
+  pipelineBatch();
   concurrentCompaction();
   legacyImport();
   DONE("persist");

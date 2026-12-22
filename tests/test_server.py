@@ -131,6 +131,40 @@ class Protocol:
         s.close()
         self.assertEqual(self.srv.call("GET x"), "(nil)")
 
+    def test_resp_clients_and_native_clients_share_the_store(self):
+        def resp(*args):
+            out = b"*%d\r\n" % len(args)
+            for a in args:
+                out += b"$%d\r\n%s\r\n" % (len(a), a)
+            return out
+
+        with self.srv.connect() as s:
+            # Pipelined, split into 5-byte writes, plus an inline command.
+            data = (
+                resp(b"SET", b"r", b"7")
+                + resp(b"INCR", b"r")
+                + resp(b"MGET", b"r", b"none")
+                + b"PING\r\n"
+                + resp(b"GET", b"none")
+                + resp(b"LPUSH", b"l", b"x")
+            )
+            for i in range(0, len(data), 5):
+                s.sendall(data[i : i + 5])
+                time.sleep(0.001)
+            want = (
+                b"+OK\r\n:8\r\n*2\r\n$1\r\n8\r\n$-1\r\n+PONG\r\n$-1\r\n"
+                b"-ERR unknown command 'LPUSH'\r\n"
+            )
+            got = b""
+            deadline = time.time() + 3
+            while len(got) < len(want) and time.time() < deadline:
+                got += s.recv(4096)
+            self.assertEqual(got, want)
+        self.assertEqual(self.srv.call("GET r"), "8")  # native client, same data
+        with self.srv.connect() as s:  # malformed RESP: error reply, then closed
+            s.sendall(b"*1\r\n$3\r\nGETxx")
+            self.assertTrue(closed(s))
+
     def test_errors_are_replies(self):
         self.assertEqual(self.srv.call("BOGUS a"), "ERR syntax")
         self.assertEqual(self.srv.call("GET a b"), "ERR syntax")
@@ -207,6 +241,16 @@ class EventLoopServer(Protocol, unittest.TestCase):
     extra = ("--event-loop",)
 
 
+class MultiLoopServer(Protocol, unittest.TestCase):
+    extra = ("--event-loop", "--loops", "3")
+
+
+class UnbatchedThreadServer(Protocol, unittest.TestCase):
+    """The version 1 one-request-at-a-time path (--no-pipeline-batch)."""
+
+    extra = ("--no-pipeline-batch",)
+
+
 class Lifecycle(unittest.TestCase):
     def test_sigterm_with_connected_client(self):
         srv = Server("--idle-ms", "60000")
@@ -218,8 +262,33 @@ class Lifecycle(unittest.TestCase):
         self.assertLess(time.time() - t, 6)
         s.close()
 
+    def test_sigterm_after_fd_reuse(self):
+        # A client that connects and leaves frees its fd number; the next
+        # accept() often gets the same number. The server must still track
+        # and wake the new connection at shutdown (it used to lose it when
+        # the old handler finished after the new connection was accepted).
+        srv = Server("--idle-ms", "60000")
+        held = []
+        for _ in range(40):
+            socket.create_connection(("127.0.0.1", srv.port)).close()
+            s = srv.connect()
+            s.sendall(frame("SET a 1"))
+            self.assertEqual(reply(s), "OK")
+            held.append(s)
+        t = time.time()
+        self.assertEqual(srv.stop(signal.SIGTERM), 0)
+        self.assertLess(time.time() - t, 6)
+        for s in held:
+            s.close()
+
     def test_bad_arguments(self):
-        for args in (["--mode", "sync"], ["--mode", "nope"], ["--bogus"]):
+        for args in (
+            ["--mode", "sync"],
+            ["--mode", "nope"],
+            ["--bogus"],
+            ["--loops", "2"],
+            ["--event-loop", "--loops", "0"],
+        ):
             p = subprocess.run(
                 [os.path.join(BUILD, "server"), *args],
                 capture_output=True,
@@ -228,6 +297,29 @@ class Lifecycle(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(p.returncode, 2, args)
+
+    def test_port_in_use_is_refused(self):
+        # Several loops share a port with SO_REUSEPORT; a second server must
+        # still refuse a port the first one holds instead of joining it.
+        for first, second in (
+            ((), ("--event-loop", "--loops", "2")),
+            (("--event-loop", "--loops", "2"), ("--event-loop", "--loops", "2")),
+            (("--event-loop", "--loops", "2"), ()),
+        ):
+            srv = Server(*first)
+            try:
+                p = subprocess.run(
+                    [os.path.join(BUILD, "server"), "--port", str(srv.port), *second],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 1, (first, second))
+                self.assertIn("cannot listen", p.stderr)
+                self.assertEqual(srv.call("SET a 1"), "OK")
+            finally:
+                srv.stop()
 
     def test_kill_9_keeps_acknowledged_sync_writes(self):
         with tempfile.TemporaryDirectory() as d:

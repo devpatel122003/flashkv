@@ -31,7 +31,7 @@ jobs:
         run: |
           ruff check .
           ruff format --check bench client.py tests docs
-          clang-format --dry-run --Werror *.cpp *.hpp tests/*.cpp tests/*.hpp bench/*.cpp
+          clang-format --dry-run --Werror *.cpp *.hpp tests/*.cpp tests/*.hpp bench/*.cpp fuzz/*.cpp
       - name: Build
         run: cmake -S . -B build && cmake --build build -j2
       - name: Unit, model, crash and integration tests
@@ -54,6 +54,54 @@ jobs:
         with:
           name: smoke-benchmark
           path: ${{ runner.temp }}/runs
+          retention-days: 7
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang runtime and zlib
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev zlib1g-dev
+      - name: Build fuzz targets (ASan + UBSan)
+        run: |
+          CXX=clang++-18 cmake -S . -B build-fuzz -DFLASHKV_FUZZ=ON -DFLASHKV_SANITIZE=address,undefined
+          cmake --build build-fuzz -j2 --target fuzz_protocol fuzz_resp fuzz_store fuzz_recover
+      - name: Fuzz each target for 60 seconds
+        run: |
+          for t in protocol resp store recover; do
+            mkdir -p "$RUNNER_TEMP/corpus/$t" && cp fuzz/corpus/$t/* "$RUNNER_TEMP/corpus/$t/"
+            (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/build-fuzz/fuzz_$t" "corpus/$t" -max_total_time=60 -timeout=10)
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: ${{ runner.temp }}/crash-*
+          retention-days: 7
+
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install zlib and gcovr
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
+          python -m pip install gcovr==8.9
+      - name: Line coverage of server and library code
+        run: |
+          sh coverage.sh
+          { echo '```'; cat build-cov/coverage/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-html
+          path: build-cov/coverage
           retention-days: 7
 
   sanitizers:

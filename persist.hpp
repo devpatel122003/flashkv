@@ -38,6 +38,7 @@ struct RecoveryInfo {
   size_t segments = 0, records = 0, snapshotEntries = 0;
   bool usedFallback = false, truncatedTail = false, importedLegacy = false;
   bool created = false; // no manifest existed: a new store was initialized
+  bool zeroSectorTear = false; // the tail tear included zero-filled sectors
   uint64_t truncatedBytes = 0;
 };
 

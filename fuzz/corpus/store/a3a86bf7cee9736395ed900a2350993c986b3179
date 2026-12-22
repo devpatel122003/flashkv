@@ -1,0 +1,7 @@
+ a
+
+SET 1ET a
+INCR a
+MGE a Tb
+DEL a
+TLT a

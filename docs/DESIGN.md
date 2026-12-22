@@ -52,10 +52,11 @@ recovery and compaction.
 **Out of scope.** Replication and failover, authentication, binary-safe
 values, multi-key transactions.
 
-## Decision: group commit keeps the shard locked until the record is durable
+## Decision: group commit, and what a reader may see
 
 The most consequential choice was how to make durable writes cheaper without
-weakening what a reply means.
+weakening what a reply means: no client may read a value, or a missing key,
+that a crash could undo.
 
 Version 1 held the log lock across `write()` and `fdatasync()`, so every
 durable write paid one fsync in series. With 16 shards that also created a
@@ -64,33 +65,43 @@ queued for the single log lock, and every read on those shards waited behind
 the queue. That is the mechanism behind the worse tail latency with 16 shards
 in sync mode ([BENCHMARKS.md](../BENCHMARKS.md)).
 
-Group mode releases the log lock right after `write()`, so writers on other
-shards can append while one fsync runs, and the next fsync covers all of them.
-The writer keeps **its own shard** locked until the fsync that covers its
-record returns, and only then applies the change in memory and replies.
-Consequences:
+**First version: keep the shard locked until durable.** Group mode released
+the log lock right after `write()`, so writers on other shards could append
+while one fsync ran and share the next one. Each writer kept its own shard
+locked until the covering fsync returned. That kept the read rule trivially
+true, and it doubled throughput with 16 shards, but batching only happened
+across shards: with one shard there was never a second writer to batch with.
+When pipelined requests were batched per connection (one fsync wait for a
+whole batch), the batch held its shards across the fsync, and profiles showed
+most time spent waiting for shard locks.
 
-* No client can ever read a value that might be lost in a crash.
-* Ordering per key is the log order, because the shard lock is held from read
-  to apply.
-* Batching only happens across shards. With one shard there is never a second
-  writer to batch with, so group mode equals sync mode there. This is a
-  property of the design, and the measurements show it.
+**Current version: apply first, wait on log positions.** This was rejected
+at first as too easy to get wrong; the measurements made it worth doing
+carefully.
 
-**Rejected alternative: apply first, hold replies until durable.** Apply the
-write in memory and release every lock immediately, then hold the writer's
-reply until the covering fsync returns. This batches even with a single shard.
-To keep the guarantee, every *reader* that saw the new value would also have
-to wait for that fsync before replying, which means tracking the newest
-unsynced log position each read observed. A single-threaded server gets that
-for free by sending all replies after the loop's fsync (Redis with
-`appendfsync always` works roughly this way). With a thread per connection it
-is extra bookkeeping on every read, and getting it wrong silently breaks the
-durability promise. Without that bookkeeping, a client could read a value and
-act on it, and then the value could be gone after a crash. Holding the shard
-lock instead keeps the rule simple enough to test directly (`ackOrdering`).
-On this machine group commit with 16 shards gave about 2x the throughput of
-sync mode, so most of the benefit comes back once there are several shards.
+* A write appends its record, applies the change in memory, and stores the
+  record's log sequence number (LSN) in the entry and as the shard's newest
+  LSN. It releases its locks, then waits until that LSN is durable before
+  replying.
+* A read notes the LSN of every entry it returns, or the shard's newest LSN
+  for a key that is missing (it may be missing because of a delete that is not
+  yet durable), releases its locks, and waits for the largest of those before
+  replying. Reads of durable data wait for nothing.
+* A snapshot waits for the newest LSN it copied before publishing, so it never
+  makes undurable data the recovery source.
+* If the fsync fails, every request waiting on it gets `ERR storage`, reads
+  included, because the value they saw may not survive.
+
+Ordering per key is still the log order, because the shard lock is held from
+read to append. The tests that guard the rule are mutation-checked: in
+`tests/test_persist.cpp` (`pipelineBatch`), skipping the reader's entry wait,
+the reader's missing-key wait, the snapshot's wait, or the writer's wait each
+makes a test fail. The cost is 8 bytes per entry, which packing the LRU clock
+into 32 bits paid for.
+
+Result at pipeline depth 16, 50 clients: 123k ops/s with locks held across the
+fsync, 497k after; with one shard, group mode went from equal to sync mode to
+3.4x faster ([BENCHMARKS.md](../BENCHMARKS.md), items 5 and 13).
 
 ## Other choices, briefly
 
@@ -103,7 +114,9 @@ sync mode, so most of the benefit comes back once there are several shards.
   5x slower for clients that send one request at a time on this machine,
   because on loopback each `send()` runs the receiver's TCP processing in the
   sender's thread, and one thread serializes all of it. It was faster only
-  with 16-deep pipelining. See BENCHMARKS.md.
+  with 16-deep pipelining. `--loops N` now runs several loops, each with its
+  own `SO_REUSEPORT` socket; on two CPUs two loops roughly matched the
+  thread server but varied run to run. See BENCHMARKS.md.
 * **Strict tail policy.** Only an incomplete record or zero-filled tail at the
   end of the newest segment is truncated. A complete record with a bad
   checksum stops recovery even at the end, because in sync mode it may already
