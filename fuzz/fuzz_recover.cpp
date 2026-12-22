@@ -22,6 +22,31 @@ namespace fs = std::filesystem;
 static const char *kFiles[] = {"db.manifest", "db.log.1", "db.log.2",
                                "db.snap.1", "db.snap.2"};
 static fs::path g_seed, g_work;
+static std::string g_seedFiles[5]; // the seed store, read once
+
+// libFuzzer's timer signal can interrupt a system call (EINTR). The harness
+// must not mistake that for a finding: retry the directory operations, and
+// rebuild the working copy with stream writes, which retry on their own.
+// (FlashKV's own reads and writes already retry on EINTR.)
+template <class F> static void retry(F op) {
+  for (;;) {
+    std::error_code ec;
+    op(ec);
+    if (!ec)
+      return;
+    if (ec != std::errc::interrupted)
+      throw fs::filesystem_error("fuzz harness", ec);
+  }
+}
+
+static void resetWork() {
+  retry([](std::error_code &ec) { fs::remove_all(g_work, ec); });
+  retry([](std::error_code &ec) { fs::create_directories(g_work, ec); });
+  for (int i = 0; i < 5; i++) {
+    std::ofstream o(g_work / kFiles[i], std::ios::binary);
+    o.write(g_seedFiles[i].data(), std::streamsize(g_seedFiles[i].size()));
+  }
+}
 
 static StoreOptions options(const fs::path &dir) {
   StoreOptions o;
@@ -60,6 +85,23 @@ static void setup() {
     db.handle("DEL a");
     db.handle("INCR c");
   }
+  // The working copy is rebuilt from these five files only, so the seed store
+  // must consist of exactly them.
+  size_t entries = 0;
+  for (auto &e : fs::directory_iterator(g_seed)) {
+    (void)e;
+    entries++;
+  }
+  for (int i = 0; i < 5; i++) {
+    if (!fs::is_regular_file(g_seed / kFiles[i]))
+      entries = 0;
+    std::ifstream f(g_seed / kFiles[i], std::ios::binary);
+    g_seedFiles[i].assign((std::istreambuf_iterator<char>(f)), {});
+  }
+  if (entries != 5) {
+    fprintf(stderr, "fuzz_recover: seed store is not exactly the 5 files\n");
+    abort();
+  }
   if (getenv("FLASHKV_FUZZ_WRITE_SEEDS")) { // regenerate the seed corpus
     std::string dir = getenv("FLASHKV_FUZZ_WRITE_SEEDS");
     for (int i = 0; i < 5; i++) {
@@ -77,14 +119,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   (void)ready;
   if (size == 0)
     return 0;
-  fs::remove_all(g_work);
-  fs::copy(g_seed, g_work);
+  resetWork();
   fs::path target = g_work / kFiles[data[0] % 5];
-  std::string body;
-  {
-    std::ifstream f(target, std::ios::binary);
-    body.assign((std::istreambuf_iterator<char>(f)), {});
-  }
+  std::string body = g_seedFiles[data[0] % 5];
   const uint8_t *p = data + 1;
   size_t n = size - 1;
   switch (data[0] / 5 % 4) {
