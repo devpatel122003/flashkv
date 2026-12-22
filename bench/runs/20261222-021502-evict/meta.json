@@ -26,6 +26,7 @@
     "hit_rate": "hits / (hits+misses) after 100,000 warmup accesses",
     "ops_sec": "store commands per second, one thread, in process"
   },
-  "note": "Single machine, loopback TCP. Other processes may share the host.",
-  "kind": "evict"
+  "note": "Single machine, in process: no server, no sockets. Other processes may share the host.",
+  "kind": "evict",
+  "note_corrected": "The note field was fixed after the run. It first said 'loopback TCP', copied by mistake from bench/run.py. Nothing else was changed."
 }

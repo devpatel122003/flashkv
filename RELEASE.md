@@ -31,7 +31,8 @@
 * Tests now use a CHECK macro: `assert()` would have been compiled out in the
   new default build.
 * `loadgen` (native load generator, optional RESP mode for Redis), `bench/run.py`,
-  `bench/recovery.py`, `bench_evict`, `bench/report.py`.
+  `bench/recovery.py`, `bench_evict` and `bench_inproc` (via `bench/native.py`),
+  `bench/profile.sh` with `bench/stacks.py`, `bench/report.py`.
 
 ### Verification for this draft
 See the status table in the pull request or the session report: unit,

@@ -1,0 +1,8 @@
+{
+  "samples": 8,
+  "thread_stacks": 37,
+  "states": {
+    "waiting for the next request (recv)": 24,
+    "sending a reply": 13
+  }
+}

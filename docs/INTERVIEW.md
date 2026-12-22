@@ -48,7 +48,9 @@ predicted.
 | Version 1 benchmark | Python client (GIL, interpreter) | ~10.5k ops/s client ceiling vs ~232k with the native client on the same server |
 | Memory mode, native client | kernel loopback TCP and scheduling on 4 shared CPUs; shard count irrelevant | 1 vs 16 shards overlap in every cell |
 | Sync mode | one fsync per write, serialized under the log lock | records per fsync = 1.00; 89% of writes waited for the log lock with 16 shards |
-| Group mode, 16 shards | fsync latency, shared by ~3 writers | 65.8k ops/s, 3.0 records per fsync |
+| Sync mode, stack samples | the same convoy, seen directly | 16 shards, +1 ms fsync: 1,284 of 1,514 thread-samples waiting on a shard lock, 196 on the log lock |
+| Group mode, 16 shards | fsync latency, shared by ~3 writers; readers still wait on shards held until durable | 65.8k ops/s, 3.0 records per fsync; 1,260 of 1,500 samples still on shard locks |
+| Store alone, no network | shard locks, as designed | 4 threads: 16 shards 8.47M vs 1 shard 2.12M reads/s |
 | Event loop, depth 1 | one thread doing every `send()`, which on loopback also runs the receiver's TCP path | 68k ops/s at 100% of one core; gdb samples mostly in `send()` |
 
 ## Costs at 10x load

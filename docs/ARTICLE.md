@@ -67,6 +67,12 @@ about 3,100 ops/s for both shard counts (every write still pays its own
 fsync) and the gap in the tail widened: p99 97.7 ms with 16 shards against
 68.0 ms with one, in all five repeats.
 
+Stack samples told the same story without the counters. With the 1 ms
+sleep and 16 shards, I paused the server 30 times with gdb and recorded what
+every request thread was doing: 1,284 thread-samples were waiting for a
+shard lock, 196 for the log lock, and in 28 of the 30 samples one thread was
+inside `fdatasync`. One thread doing I/O, everyone else in line behind it.
+
 ## One change
 
 If writers on different shards are already queued, they could share one
@@ -90,6 +96,25 @@ per cell ([figure 3](bench/index.html#e8-sync-vs-group-delay0)):
 One shard: no change. Sixteen shards: about twice the durable throughput on
 this disk and almost four times on the slow one.
 
+The stack samples moved the way the change predicts, but not all the way.
+Waits for the log lock went from 196 to 2, and 174 samples were now waiting
+for a shared fsync. Still, 1,260 were waiting for shard locks, because a
+writer holds its shard until its record is durable. That rule is what keeps
+readers from seeing a value a crash could erase, so loosening it is a design
+decision, not a free speedup.
+
+## Was sharding ever the problem?
+
+No. I ran the store with no network at all: threads calling it directly in
+one process, same keys and request mix. With one thread, 16 shards were no
+faster (and on plain reads slightly slower, within noise), which is what an
+uncontended lock should cost. With 4 threads on 4 CPUs, 16 shards did 8.47M
+reads per second against 2.12M for one shard, and 3.31M vs 1.10M with 20%
+INCR ([figure 9](bench/index.html#inproc)). Over TCP the server never got
+near those rates, so the shard locks were not what limited it in memory
+mode. They only mattered once something slow, the fsync, happened while one
+was held.
+
 ## What I got wrong along the way
 
 * **An event loop was not faster.** I expected a single-threaded epoll
@@ -112,9 +137,9 @@ this disk and almost four times on the slow one.
   reproduce here, where `fdatasync` takes about 50 µs at the median. The
   1 ms sleep shows the same mechanism, but it is not a model of that disk.
 * Client and server share 4 CPUs. At 50 clients that is 100 busy threads.
-* In sync and group modes the server burns more than one core at 50 clients,
-  probably on contended mutex and condition-variable wakeups. I have not
-  profiled that.
+* In sync and group modes the server burns more than one core at 50 clients.
+  strace puts most of its syscall time in `futex`, which points at mutex and
+  condition-variable wakeups, but I have not measured CPU time per function.
 
 ## Reproduce
 
