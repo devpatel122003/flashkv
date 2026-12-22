@@ -1,7 +1,17 @@
+"""FlashKV command-line client, demo and original Python benchmark.
+
+  python3 client.py demo          # pipelined demo with a forced restart
+  python3 client.py bench 10000   # original 48-cell Python benchmark
+  python3 client.py SET counter 9 # send one command to 127.0.0.1:16379
+
+FLASHKV_PORT overrides the port and FLASHKV_BUILD the build directory.
+"""
+
 import functools
 import itertools
 import json
 import operator
+import os
 import random
 import socket
 import statistics
@@ -13,9 +23,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+PORT = int(os.environ.get("FLASHKV_PORT", "16379"))
+BUILD = os.environ.get("FLASHKV_BUILD", "build")
 
-def connect():
-    return socket.create_connection(("127.0.0.1", 16379), 5)
+
+def connect(port=None):
+    return socket.create_connection(("127.0.0.1", port or PORT), 5)
 
 
 def frame(s):
@@ -29,10 +42,12 @@ def reply(s):
 
 
 @contextmanager
-def server(shards, path):
-    p = subprocess.Popen(["build/server", str(shards)] + ([path] if path else []))
+def server(shards, path, extra=()):
+    args = [f"{BUILD}/server", str(shards)] + ([path] if path else [])
+    args += ["--port", str(PORT), *extra]
+    p = subprocess.Popen(args)
     try:
-        for _ in range(100):
+        for _ in range(300):
             time.sleep(0.01)
             if p.poll() is not None:
                 raise RuntimeError("server exited")
@@ -84,6 +99,29 @@ def demo():
             assert r == "7 (nil)"
 
 
+def run_workload(port, clients, n, hot, mixed):
+    """Original Python load: one thread and connection per client, one
+    request in flight, seed 42 + client index. Returns (seconds, latencies)."""
+
+    def work(i):
+        rng = random.Random(i + 42)
+        times = []
+        with connect(port) as s:
+            for _ in range(i, n, clients):
+                op = "INCR" if mixed and rng.random() < 0.2 else "GET"
+                key = 0 if hot and rng.random() < 0.9 else rng.randrange(100)
+                t = time.perf_counter()
+                s.sendall(frame(f"{op} {key}"))
+                assert reply(s).isdigit()
+                times.append(time.perf_counter() - t)
+        return times
+
+    start = time.perf_counter()
+    with ThreadPoolExecutor(clients) as pool:
+        times = functools.reduce(operator.iadd, pool.map(work, range(clients)), [])
+    return time.perf_counter() - start, times
+
+
 def bench(n):
     for shards, clients, hot, mixed, sync in itertools.product(
         [1, 16], [1, 10, 50], [False, True], [False, True], [False, True]
@@ -97,25 +135,7 @@ def bench(n):
                     s.sendall(frame(f"SET {i} 0"))
                     reply(s)
 
-            def work(i, clients=clients, mixed=mixed, hot=hot):
-                rng = random.Random(i + 42)
-                times = []
-                with connect() as s:
-                    for _ in range(i, n, clients):
-                        op = "INCR" if mixed and rng.random() < 0.2 else "GET"
-                        key = 0 if hot and rng.random() < 0.9 else rng.randrange(100)
-                        t = time.perf_counter()
-                        s.sendall(frame(f"{op} {key}"))
-                        assert reply(s).isdigit()
-                        times.append(time.perf_counter() - t)
-                return times
-
-            start = time.perf_counter()
-            with ThreadPoolExecutor(clients) as pool:
-                times = functools.reduce(
-                    operator.iadd, pool.map(work, range(clients)), []
-                )
-            elapsed = time.perf_counter() - start
+            elapsed, times = run_workload(PORT, clients, n, hot, mixed)
             with open(f"/proc/{p.pid}/status") as f:
                 rss = next(x for x in f if x.startswith("VmHWM")).split()[1]
             with open(f"/proc/{p.pid}/stat") as f:
