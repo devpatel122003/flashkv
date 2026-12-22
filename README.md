@@ -14,6 +14,11 @@ answer one question: **why did 16 shards look slower than 1?**
 pipelined commands, a key with a 1-second TTL, compaction, `kill -9`,
 restart. The counter survives and the expired key stays gone.*
 
+## Choose a durability test
+
+Take one write from [the client examples](docs/USAGE.md) and identify when its acknowledgement is sent in [the recovery policy](docs/DURABILITY.md). Then choose a matching failure case in [the testing guide](docs/TESTING.md). A clean restart exercises log replay. A process kill also exercises interrupted writes. Neither simulates losing the operating system’s page cache.
+
+
 ## Why
 
 Sharding should let threads working on different keys stop waiting for each
