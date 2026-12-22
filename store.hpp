@@ -42,11 +42,13 @@ struct Store {
     I expiry = 0;
     uint64_t touched = 0; // logical access time (LRU)
     uint32_t hits = 0;    // access count (LFU)
+    uint64_t lsn = 0;     // log record of the last write (0: recovered)
   };
   struct Shard {
     size_t cursor = 0;
     std::mutex lock;
     std::unordered_map<S, Entry> data;
+    uint64_t lastLsn = 0; // newest write to this shard, deletes included
   };
 
   // Original constructor: durable=true is sync mode, false is buffered.
@@ -63,8 +65,8 @@ struct Store {
   S run(S request);       // one data command
   S handle(const S &msg); // run() plus SNAPSHOT and STATS
   // Several requests from one connection, replies in order. In group mode the
-  // writes share one fsync wait; the batch's shard locks are held until it is
-  // durable, so other clients still never read a value that is not on disk.
+  // whole batch waits once for an fsync covering its writes and everything it
+  // read, so its writes share one fsync and no reply reveals unsynced data.
   std::vector<S> runBatch(const std::vector<S> &requests);
   void clean(); // bounded expiry sweep
   S snapshot(); // compaction: rotate, snapshot, publish
@@ -83,19 +85,10 @@ struct Store {
 
 private:
   enum class Outcome { Done, NeedEviction };
-  struct Undo {
-    S key;
-    bool existed;
-    Entry old;
-    size_t before, after;
-  };
-  struct Batch {
-    std::vector<Undo> undo;
-    uint64_t lsn = 0;
-  };
   Outcome attempt(const struct Command &cmd, bool allShards, S &reply);
   Outcome execute(const struct Command &cmd, bool allShards, S &reply,
-                  Batch *batch);
+                  uint64_t &waitFor);
+  bool durableBy(uint64_t lsn);
   bool evictFor(size_t need, const S &keep, std::vector<Mutation> &evicted);
   void applyRecovered(const Mutation &m);
   std::unique_lock<std::mutex> lockLog();

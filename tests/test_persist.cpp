@@ -262,9 +262,13 @@ static void interiorCorruption() {
 // A crash at each step of compaction loses nothing acknowledged, including
 // writes made after the log rotated.
 static void compactionCrashPoints() {
-  const char *points[] = {"rotated",          "snapshot-written",
-                          "snapshot-renamed", "snapshot-dir-synced",
-                          "manifest-written", "manifest-renamed",
+  const char *points[] = {"rotated",
+                          "copy-started",
+                          "snapshot-written",
+                          "snapshot-renamed",
+                          "snapshot-dir-synced",
+                          "manifest-written",
+                          "manifest-renamed",
                           "cleaned"};
   for (auto point : points) {
     for (int round = 0; round < 2; round++) {
@@ -417,7 +421,10 @@ static void diskErrors() {
       CHECK_EQ(db.run("SET b 2"), "ERR storage");
       CHECK_EQ(db.run("SET c 3"), "ERR storage");
       CHECK_EQ(db.run("GET a"), "1");
-      CHECK_EQ(db.run("GET b"), "(nil)"); // never applied in memory
+      // Sync mode never applied b in memory. Group mode applied it before the
+      // fsync, so reading it now reports the unknown outcome instead.
+      CHECK_EQ(db.run("GET b"),
+               mode == Durability::Sync ? "(nil)" : "ERR storage");
       CHECK(db.stats().find("failed=1") != string::npos);
       CHECK_EQ(db.snapshot(), "ERR storage");
     }
@@ -503,9 +510,9 @@ static void ackOrdering() {
 }
 
 // Pipelined batches (Store::runBatch) in group mode: every reply comes after
-// an fdatasync covering the whole batch; a failed fdatasync undoes the batch
-// in memory and reports ERR storage for all of it; and no other client can
-// read a batched value before it is durable.
+// an fdatasync covering the whole batch; a failed fdatasync reports ERR
+// storage for all of it and for later reads of what it touched; and no other
+// client can read a batched value before it is durable.
 static void pipelineBatch() {
   {
     string d = tempDir();
@@ -539,12 +546,20 @@ static void pipelineBatch() {
     string d = tempDir();
     FaultyIo io;
     Store db(opts(d, Durability::Group, nullptr, &io));
+    // z lives in a shard the failed batch does not touch.
+    string z = "z";
+    while (db.shard(z) == db.shard("a") || db.shard(z) == db.shard("b"))
+      z += "z";
     CHECK_EQ(db.run("SET a 1"), "OK");
+    CHECK_EQ(db.run("SET " + z + " 9"), "OK");
     io.failAt["fdatasync"] = io.calls["fdatasync"] + 1;
     auto got = db.runBatch({"SET a 2", "INCR a", "SET b 5", "GET a", "BOGUS"});
     for (auto &r : got)
       CHECK_EQ(r, "ERR storage");
-    CHECK_EQ(db.run("MGET a b"), "1 (nil)"); // undone in memory
+    // a and b now hold values of unknown durability: reads say so rather
+    // than reveal them. Durable data elsewhere stays readable.
+    CHECK_EQ(db.run("MGET a b"), "ERR storage");
+    CHECK_EQ(db.run("GET " + z), "9");
     CHECK_EQ(db.run("SET c 1"), "ERR storage");
     fs::remove_all(d);
   }
@@ -588,6 +603,54 @@ static void pipelineBatch() {
     reader.join();
     CHECK(seen > 0);
     CHECK(dirty == 0);
+
+    // A pending delete: a reader must not report the key missing until the
+    // delete is on disk. Only one writer, so "durable" means every byte
+    // written to the log is synced when the reader's reply arrives.
+    for (int i = 0; i < 20; i++) {
+      CHECK_EQ(db.run("SET gone 1"), "OK");
+      atomic<bool> started = false;
+      thread writer([&] {
+        started = true;
+        CHECK_EQ(db.run("DEL gone"), "1");
+      });
+      while (!started)
+        this_thread::yield();
+      this_thread::sleep_for(chrono::milliseconds(1)); // inside the 5 ms fsync
+      string v = db.run("GET gone");
+      if (v == "(nil)") {
+        lock_guard g(io.mu);
+        for (auto &[id, n] : io.written)
+          if (io.pathOf[id].find("db.log.") != string::npos)
+            CHECK(io.synced[id] >= n);
+      }
+      writer.join();
+    }
+    fs::remove_all(d);
+  }
+  {
+    // Compaction may copy a value whose record is not yet durable; it must
+    // not publish the snapshot unless that record becomes durable. Here the
+    // fsync covering it fails, so SNAPSHOT must not report success.
+    string d = tempDir();
+    FaultyIo io;
+    Store db(opts(d, Durability::Group, nullptr, &io));
+    CHECK_EQ(db.run("SET a 1"), "OK");
+    thread writer;
+    db.crashHook = [&](const char *p) {
+      if (string(p) != "copy-started")
+        return;
+      io.failAt["fdatasync"] = io.calls["fdatasync"] + 1;
+      writer = thread([&] { CHECK_EQ(db.run("SET k v"), "ERR storage"); });
+      auto &sh = db.shards[db.shard("k")];
+      for (bool there = false; !there; this_thread::yield()) {
+        lock_guard g(sh.lock);
+        there = sh.data.count("k") > 0; // applied in memory, fsync pending
+      }
+    };
+    CHECK(db.snapshot() != "OK");
+    writer.join();
+    db.crashHook = nullptr;
     fs::remove_all(d);
   }
 }
