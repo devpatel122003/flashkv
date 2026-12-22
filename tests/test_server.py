@@ -131,6 +131,40 @@ class Protocol:
         s.close()
         self.assertEqual(self.srv.call("GET x"), "(nil)")
 
+    def test_resp_clients_and_native_clients_share_the_store(self):
+        def resp(*args):
+            out = b"*%d\r\n" % len(args)
+            for a in args:
+                out += b"$%d\r\n%s\r\n" % (len(a), a)
+            return out
+
+        with self.srv.connect() as s:
+            # Pipelined, split into 5-byte writes, plus an inline command.
+            data = (
+                resp(b"SET", b"r", b"7")
+                + resp(b"INCR", b"r")
+                + resp(b"MGET", b"r", b"none")
+                + b"PING\r\n"
+                + resp(b"GET", b"none")
+                + resp(b"LPUSH", b"l", b"x")
+            )
+            for i in range(0, len(data), 5):
+                s.sendall(data[i : i + 5])
+                time.sleep(0.001)
+            want = (
+                b"+OK\r\n:8\r\n*2\r\n$1\r\n8\r\n$-1\r\n+PONG\r\n$-1\r\n"
+                b"-ERR unknown command 'LPUSH'\r\n"
+            )
+            got = b""
+            deadline = time.time() + 3
+            while len(got) < len(want) and time.time() < deadline:
+                got += s.recv(4096)
+            self.assertEqual(got, want)
+        self.assertEqual(self.srv.call("GET r"), "8")  # native client, same data
+        with self.srv.connect() as s:  # malformed RESP: error reply, then closed
+            s.sendall(b"*1\r\n$3\r\nGETxx")
+            self.assertTrue(closed(s))
+
     def test_errors_are_replies(self):
         self.assertEqual(self.srv.call("BOGUS a"), "ERR syntax")
         self.assertEqual(self.srv.call("GET a b"), "ERR syntax")

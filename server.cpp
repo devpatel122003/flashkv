@@ -66,13 +66,64 @@ static bool transfer(int s, void *buf, size_t n, bool output) {
   return true;
 }
 
-// Thread-per-connection handler (unchanged I/O pattern from version 1).
+// Runs every complete command in `in`, appending RESP replies to `out`.
+// Returns false on a protocol error (the caller closes the connection).
+static bool runResp(RespDecoder &in, Store &store, string &out) {
+  vector<string> args;
+  for (;;) {
+    auto st = in.next(args);
+    if (st == RespDecoder::Status::NeedMore)
+      return true;
+    if (st == RespDecoder::Status::Bad) {
+      out += "-ERR Protocol error\r\n";
+      return false;
+    }
+    if (args.empty())
+      continue; // blank inline line
+    auto call = respTranslate(args);
+    out += call.reply.empty() ? respReply(call.kind, store.handle(call.native))
+                              : call.reply;
+  }
+}
+
+// RESP over thread-per-connection: replies to everything that arrived in one
+// read are sent together, so pipelined clients get one send per batch.
+static void serveResp(int client, Store &store) {
+  RespDecoder in;
+  char buf[1 << 16];
+  string out;
+  for (;;) {
+    auto k = recv(client, buf, sizeof buf, 0);
+    if (k < 0 && errno == EINTR)
+      continue;
+    if (k <= 0)
+      break;
+    in.feed(buf, size_t(k));
+    out.clear();
+    bool ok = runResp(in, store, out);
+    if (!out.empty() && !transfer(client, out.data(), out.size(), true))
+      break;
+    if (!ok)
+      break;
+  }
+  close(client);
+}
+
+// Thread-per-connection handler (unchanged I/O pattern from version 1 for the
+// native protocol; RESP clients are detected by their first byte).
 static void serve(int client, Store &store, int idleMs) {
   int one = 1;
   setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   timeval timeout{idleMs / 1000, (idleMs % 1000) * 1000};
   for (int opt : {SO_RCVTIMEO, SO_SNDTIMEO})
     setsockopt(client, SOL_SOCKET, opt, &timeout, sizeof timeout);
+  char first;
+  ssize_t peeked;
+  do
+    peeked = recv(client, &first, 1, MSG_PEEK);
+  while (peeked < 0 && errno == EINTR);
+  if (peeked == 1 && looksLikeResp(first))
+    return serveResp(client, store);
   uint32_t len;
   while (transfer(client, &len, 4, false)) {
     auto n = ntohl(len);
@@ -134,7 +185,9 @@ static int runThreads(int s, Store &db, const Config &cfg) {
 // ---- Event-loop prototype
 // ----------------------------------------------------
 struct Conn {
+  enum class Proto { Unknown, Native, Resp } proto = Proto::Unknown;
   FrameDecoder in;
+  RespDecoder resp;
   string out;
   size_t sent = 0;
   uint32_t mask = EPOLLIN; // events currently registered
@@ -166,6 +219,8 @@ static int runEventLoop(int s, Store &db, const Config &cfg) {
   // Runs complete requests until the output cap is reached. Returns false on
   // a bad frame length.
   auto process = [&](Conn &c) {
+    if (c.proto == Conn::Proto::Resp)
+      return runResp(c.resp, db, c.out);
     string req;
     while (c.out.size() - c.sent < kOutCap) {
       auto st = c.in.next(req);
@@ -231,7 +286,13 @@ static int runEventLoop(int s, Store &db, const Config &cfg) {
         if (k == 0 || (k < 0 && errno != EAGAIN && errno != EINTR))
           ok = false;
         else if (k > 0) {
-          c.in.feed(buf, size_t(k));
+          if (c.proto == Conn::Proto::Unknown)
+            c.proto =
+                looksLikeResp(buf[0]) ? Conn::Proto::Resp : Conn::Proto::Native;
+          if (c.proto == Conn::Proto::Resp)
+            c.resp.feed(buf, size_t(k));
+          else
+            c.in.feed(buf, size_t(k));
           c.active = now;
         }
       }

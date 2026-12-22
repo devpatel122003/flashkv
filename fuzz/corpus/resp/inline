@@ -1,0 +1,3 @@
+PING
+get a
+MGET a b c
