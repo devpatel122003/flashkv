@@ -12,6 +12,7 @@ runs are missing is skipped and listed as missing.
 
 import csv
 import glob
+import itertools
 import html
 import json
 import re
@@ -64,6 +65,10 @@ def fmt(x, unit=""):
     return s + unit
 
 
+# Unique, stable ids for chart titles (several charts share a title).
+CHART_IDS = itertools.count(1)
+
+
 # ---- SVG helpers ---------------------------------------------------------------
 def esc(s):
     return html.escape(str(s), quote=True)
@@ -78,7 +83,7 @@ def hbars(title, groups, series, data, unit, note=""):
     vmax = max((s["max"] for s in data.values() if s), default=1) or 1
     rows_h = len(groups) * (len(series) * (bar_h + gap) + pad)
     height = rows_h + 40
-    tid = "t" + str(abs(hash(title)) % 10**8)
+    tid = f"t{next(CHART_IDS)}"
     out = [
         f'<svg viewBox="0 0 {width} {height}" role="img" aria-labelledby="{tid}" '
         f'class="chart"><title id="{tid}">{esc(title)}</title>'
@@ -150,7 +155,7 @@ def lines(title, xs, series, data, unit, xlabel, ylabel):
     width, height, left, bottom = 720, 300, 70, 40
     pw, ph = width - left - 120, height - bottom - 20
     vmax = max((s["max"] for s in data.values() if s), default=1) or 1
-    tid = "t" + str(abs(hash(title)) % 10**8)
+    tid = f"t{next(CHART_IDS)}"
     out = [
         f'<svg viewBox="0 0 {width} {height}" role="img" aria-labelledby="{tid}" class="chart">'
         f'<title id="{tid}">{esc(title)}</title>'
