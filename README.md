@@ -116,8 +116,9 @@ are in [docs/DESIGN.md](docs/DESIGN.md).
 
 * Single machine, loopback only. No replication, authentication or TLS.
 * Keys and values cannot contain whitespace (version 1 protocol).
-* Crash tests cover process crashes. Power loss is not tested; the sync and
-  group guarantees assume the disk honours `fdatasync`.
+* Crash tests cover process crashes. Power loss is simulated in-process
+  (about 8,000 simulated disks, [details](docs/DURABILITY.md)), not tested on
+  hardware; the sync and group guarantees assume the disk honours `fdatasync`.
 * Pipelined writes on one connection are made durable one at a time, so with
   deep pipelines Redis is several times faster on durable writes.
 * The event-loop server is a prototype for experiments and is not the default.

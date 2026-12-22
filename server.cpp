@@ -358,7 +358,9 @@ int main(int argc, char **argv) {
          << " log records, " << r->segments << " segments"
          << (r->usedFallback ? ", used previous generation" : "")
          << (r->truncatedTail
-                 ? ", truncated " + to_string(r->truncatedBytes) + " tail bytes"
+                 ? ", truncated " + to_string(r->truncatedBytes) +
+                       " tail bytes" +
+                       (r->zeroSectorTear ? " after a zero-filled sector" : "")
                  : "")
          << (r->importedLegacy ? ", imported version 1 log" : "") << ")\n";
   int s = socket(AF_INET, SOCK_STREAM, 0);

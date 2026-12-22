@@ -1,7 +1,7 @@
 // Recovery, corruption handling, compaction crash points and disk errors.
 // "Crash" here means the process stops at a named point (an exception from
 // the crash hook, then the Store is dropped). These tests cover process
-// crashes; they do not simulate power loss or lost page-cache writes.
+// crashes; power loss is simulated separately in test_powerloss.cpp.
 #include "store.hpp"
 #include "tests/check.hpp"
 #include <atomic>
@@ -182,7 +182,49 @@ static void tornTail() {
 }
 
 // Damage to a complete record is never silently skipped, even the last one:
-// a synced write may already have been acknowledged.
+// a synced write may already have been acknowledged. The one exception is
+// zeroTear() below: zero-filled sectors at the end of the newest segment.
+// A power cut can leave unsynced sectors zero even ahead of later sectors
+// that did reach the disk. A bad record in the newest segment that overlaps a
+// zero-filled sector is truncated (with everything after it, which cannot
+// have been acknowledged); the same record with non-zero damage still refuses.
+static void zeroTear() {
+  string d = tempDir();
+  {
+    Store db(opts(d, Durability::Sync));
+    db.run("SET a 1");
+    db.run("SET b " + string(1500, 'x')); // spans several 512-byte sectors
+    db.run("SET c 3");
+  }
+  string log = d + "/db.log.1", good = slurp(log);
+  CHECK(good.size() > 1536);
+  for (int kind = 0; kind < 3; kind++) {
+    string bad = good;
+    if (kind == 0) // a whole sector inside b reads back as zeros
+      fill(bad.begin() + 512, bad.begin() + 1024, '\0');
+    else if (kind == 1) // zeros from inside b to the end of the file
+      fill(bad.begin() + 600, bad.end(), '\0');
+    else // one flipped bit inside b: corruption, not a tear
+      bad[700] ^= 0x01;
+    spit(log, bad);
+    try {
+      Store db(opts(d, Durability::Sync));
+      CHECK(kind != 2);
+      CHECK_EQ(db.run("MGET a b c"), "1 (nil) (nil)");
+      CHECK(db.recovery()->truncatedTail && db.recovery()->zeroSectorTear);
+      CHECK_EQ(db.run("SET d 4"), "OK");
+    } catch (runtime_error &e) {
+      CHECK(kind == 2);
+      CHECK(string(e.what()).find("checksum") != string::npos);
+    }
+    if (kind != 2) {
+      Store db(opts(d, Durability::Sync)); // the truncation itself is durable
+      CHECK_EQ(db.run("MGET a b c d"), "1 (nil) (nil) 4");
+    }
+  }
+  fs::remove_all(d);
+}
+
 static void interiorCorruption() {
   string d = tempDir();
   {
@@ -565,6 +607,7 @@ static void legacyImport() {
 int main() {
   freshLayout();
   tornTail();
+  zeroTear();
   interiorCorruption();
   compactionCrashPoints();
   corruptSnapshotFallsBack();

@@ -3,8 +3,8 @@
 Everything here ran on one 4-CPU Linux VM over loopback with synthetic
 workloads. Nothing is deployed and nothing has served real traffic. The
 event-loop server and group-commit caps are prototypes; sync and group modes
-are tested (unit, crash-point, kill -9 and ThreadSanitizer) but not under
-power loss.
+are tested (unit, crash-point, kill -9, ThreadSanitizer, fuzzing) and power
+loss is simulated in-process, not tested on hardware.
 
 ## 30-second pitch
 
