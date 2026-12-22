@@ -5,7 +5,7 @@
 //          [--port 16379] [--max-conns 64] [--idle-ms 2000]
 //          [--evict reject|lru|lfu] [--maxmemory BYTES]
 //          [--group-batch N] [--group-wait-us N] [--compact-bytes N]
-//          [--event-loop]
+//          [--event-loop] [--fsync-delay-us N  (experiment: slower disk)]
 //
 // Default connection model: one thread per client, at most --max-conns, one
 // reply in flight per connection. --event-loop selects a single-threaded
@@ -33,8 +33,21 @@ using namespace std;
 static volatile sig_atomic_t stopping = 0;
 static void onSignal(int) { stopping = 1; }
 
+// Experiment knob: emulate a slower disk by sleeping after each successful
+// fdatasync. Used to test the "slow fsync makes sharding hurt" hypothesis.
+struct DelayIo : Io {
+  int us;
+  explicit DelayIo(int d) : us(d) {}
+  int fdatasync(int fd) override {
+    int r = Io::fdatasync(fd);
+    this_thread::sleep_for(chrono::microseconds(us));
+    return r;
+  }
+};
+
 struct Config {
   StoreOptions store;
+  int fsyncDelayUs = 0;
   int port = 16379, maxConns = 64, idleMs = 2000;
   uint64_t compactBytes = 64ull << 20;
   bool eventLoop = false;
@@ -268,6 +281,8 @@ static bool parseArgs(int argc, char **argv, Config &cfg) {
       cfg.store.groupMaxWaitUs = stoi(val());
     else if (a == "--compact-bytes")
       cfg.compactBytes = stoull(val());
+    else if (a == "--fsync-delay-us")
+      cfg.fsyncDelayUs = stoi(val());
     else if (a == "--event-loop")
       cfg.eventLoop = true;
     else if (a == "--evict") {
@@ -313,6 +328,11 @@ int main(int argc, char **argv) {
   } catch (exception &e) {
     cerr << "flashkv: " << e.what() << "\n";
     return 2;
+  }
+  unique_ptr<DelayIo> slow;
+  if (cfg.fsyncDelayUs > 0) {
+    slow = make_unique<DelayIo>(cfg.fsyncDelayUs);
+    cfg.store.io = slow.get();
   }
   unique_ptr<Store> db;
   try {
