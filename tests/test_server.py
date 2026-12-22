@@ -262,6 +262,25 @@ class Lifecycle(unittest.TestCase):
         self.assertLess(time.time() - t, 6)
         s.close()
 
+    def test_sigterm_after_fd_reuse(self):
+        # A client that connects and leaves frees its fd number; the next
+        # accept() often gets the same number. The server must still track
+        # and wake the new connection at shutdown (it used to lose it when
+        # the old handler finished after the new connection was accepted).
+        srv = Server("--idle-ms", "60000")
+        held = []
+        for _ in range(40):
+            socket.create_connection(("127.0.0.1", srv.port)).close()
+            s = srv.connect()
+            s.sendall(frame("SET a 1"))
+            self.assertEqual(reply(s), "OK")
+            held.append(s)
+        t = time.time()
+        self.assertEqual(srv.stop(signal.SIGTERM), 0)
+        self.assertLess(time.time() - t, 6)
+        for s in held:
+            s.close()
+
     def test_bad_arguments(self):
         for args in (
             ["--mode", "sync"],
