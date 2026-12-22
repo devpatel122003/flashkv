@@ -62,8 +62,12 @@ struct Store {
   size_t shard(const S &k) const { return std::hash<S>{}(k) % shards.size(); }
   S run(S request);       // one data command
   S handle(const S &msg); // run() plus SNAPSHOT and STATS
-  void clean();           // bounded expiry sweep
-  S snapshot();           // compaction: rotate, snapshot, publish
+  // Several requests from one connection, replies in order. In group mode the
+  // writes share one fsync wait; the batch's shard locks are held until it is
+  // durable, so other clients still never read a value that is not on disk.
+  std::vector<S> runBatch(const std::vector<S> &requests);
+  void clean(); // bounded expiry sweep
+  S snapshot(); // compaction: rotate, snapshot, publish
   bool compactionDue(uint64_t segmentBytes) const;
   S stats();
   size_t keys();
@@ -79,7 +83,19 @@ struct Store {
 
 private:
   enum class Outcome { Done, NeedEviction };
+  struct Undo {
+    S key;
+    bool existed;
+    Entry old;
+    size_t before, after;
+  };
+  struct Batch {
+    std::vector<Undo> undo;
+    uint64_t lsn = 0;
+  };
   Outcome attempt(const struct Command &cmd, bool allShards, S &reply);
+  Outcome execute(const struct Command &cmd, bool allShards, S &reply,
+                  Batch *batch);
   bool evictFor(size_t need, const S &keep, std::vector<Mutation> &evicted);
   void applyRecovered(const Mutation &m);
   std::unique_lock<std::mutex> lockLog();
@@ -93,5 +109,6 @@ private:
   std::mt19937_64 rng;
   // Contention counters (nanoseconds spent waiting for a contended mutex).
   std::atomic<uint64_t> shardWaitNs{0}, shardContended{0}, logWaitNs{0},
-      logContended{0}, ops{0}, evictions{0}, compactions{0};
+      logContended{0}, ops{0}, evictions{0}, compactions{0}, batches{0},
+      batchedWrites{0};
 };

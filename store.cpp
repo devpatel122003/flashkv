@@ -152,7 +152,6 @@ bool Store::evictFor(size_t need, const S &keep, vector<Mutation> &evicted) {
 }
 
 Store::Outcome Store::attempt(const Command &cmd, bool allShards, S &reply) {
-  const S &op = cmd.op;
   set<size_t> order;
   if (allShards)
     for (size_t i = 0; i < shards.size(); i++)
@@ -164,6 +163,16 @@ Store::Outcome Store::attempt(const Command &cmd, bool allShards, S &reply) {
   vector<unique_lock<mutex>> locks;
   for (auto i : order)
     locks.push_back(timedLock(shards[i].lock, shardWaitNs, shardContended));
+  return execute(cmd, allShards, reply, nullptr);
+}
+
+// Runs one command. The caller holds the shard locks for its keys (or all of
+// them when allShards). With a batch, a group-mode write is applied at once
+// and recorded for undo instead of waiting for its fsync; runBatch waits once
+// for the whole batch before any lock is released.
+Store::Outcome Store::execute(const Command &cmd, bool allShards, S &reply,
+                              Batch *batch) {
+  const S &op = cmd.op;
   I now = clock();
   bool track = opt.evict != Evict::Reject;
   auto find = [&](const S &key) -> Entry * {
@@ -278,6 +287,13 @@ Store::Outcome Store::attempt(const Command &cmd, bool allShards, S &reply) {
     apply();
     return reply = out, Outcome::Done;
   }
+  if (batch) {
+    batch->undo.push_back(
+        {k, cur != nullptr, cur ? *cur : Entry{}, before, after});
+    batch->lsn = lsn;
+    apply();
+    return reply = out, Outcome::Done;
+  }
   // Group commit: release the log lock so writers on other shards can append
   // and share one fdatasync; keep this key's shard locked until it is durable
   // so no reader can see a value that might not survive a crash.
@@ -289,6 +305,82 @@ Store::Outcome Store::attempt(const Command &cmd, bool allShards, S &reply) {
   }
   apply();
   return reply = out, Outcome::Done;
+}
+
+vector<S> Store::runBatch(const vector<S> &requests) {
+  vector<S> replies;
+  replies.reserve(requests.size());
+  // Batching only changes anything when writes wait for a shared fsync.
+  bool batchable = log && opt.mode == Durability::Group && requests.size() > 1;
+  if (!batchable) {
+    for (auto &r : requests)
+      replies.push_back(handle(r));
+    return replies;
+  }
+  size_t i = 0;
+  while (i < requests.size()) {
+    if (requests[i] == "SNAPSHOT" || requests[i] == "STATS") {
+      replies.push_back(handle(requests[i++]));
+      continue;
+    }
+    // A run of data commands up to the next SNAPSHOT/STATS.
+    size_t j = i;
+    while (j < requests.size() && requests[j] != "SNAPSHOT" &&
+           requests[j] != "STATS")
+      j++;
+    vector<Command> cmds(j - i);
+    vector<const char *> errs(j - i);
+    set<size_t> order;
+    bool all = opt.evict != Evict::Reject; // eviction needs every shard
+    for (size_t n = 0; n < cmds.size(); n++) {
+      errs[n] = parseCommand(requests[i + n], cmds[n]);
+      if (!errs[n] && !all)
+        for (auto &k : cmds[n].keys)
+          order.insert(shard(k));
+    }
+    if (all)
+      for (size_t n = 0; n < shards.size(); n++)
+        order.insert(n);
+    vector<unique_lock<mutex>> locks;
+    for (auto n : order)
+      locks.push_back(timedLock(shards[n].lock, shardWaitNs, shardContended));
+    Batch batch;
+    size_t first = replies.size();
+    for (size_t n = 0; n < cmds.size(); n++) {
+      if (errs[n]) {
+        replies.push_back(errs[n]);
+        continue;
+      }
+      ops++;
+      S reply;
+      execute(cmds[n], all, reply, &batch);
+      replies.push_back(reply);
+    }
+    if (!batch.undo.empty()) {
+      batches++;
+      batchedWrites += batch.undo.size();
+      if (!log->waitDurable(batch.lsn)) {
+        // Outcome unknown: undo in memory (the shards are still locked, so
+        // nobody saw these values) and report every reply in the batch.
+        // Keys evicted to make room are not restored; their deletions may
+        // or may not be on disk, like the batch's own records.
+        auto g = lockLog();
+        failed = true;
+        for (auto u = batch.undo.rbegin(); u != batch.undo.rend(); ++u) {
+          auto &m = shards[shard(u->key)].data;
+          if (u->existed)
+            m[u->key] = u->old;
+          else
+            m.erase(u->key);
+          used = used - u->after + u->before;
+        }
+        for (size_t n = first; n < replies.size(); n++)
+          replies[n] = "ERR storage";
+      }
+    }
+    i = j;
+  }
+  return replies;
 }
 
 void Store::clean() {
@@ -396,6 +488,8 @@ S Store::stats() {
          " sync_ns=" + to_string(log->syncNanos.load()) +
          " sync_max_ns=" + to_string(log->syncMaxNanos.load()) +
          " synced_records=" + to_string(log->batched.load()) +
-         " compactions=" + to_string(compactions.load());
+         " compactions=" + to_string(compactions.load()) +
+         " pipeline_batches=" + to_string(batches.load()) +
+         " pipeline_batched_writes=" + to_string(batchedWrites.load());
   return s;
 }

@@ -62,8 +62,8 @@ int main() {
                   "*2\r\n$3\r\nGET\r\n$1\r\na\r\n"
                   "get  b\n"
                   "*1\r\n$0\r\n\r\n";
-    vector<vector<string>> want{{"SET", "a", "hello"}, {"PING"}, {"GET", "a"},
-                                {"get", "b"}, {""}};
+    vector<vector<string>> want{
+        {"SET", "a", "hello"}, {"PING"}, {"GET", "a"}, {"get", "b"}, {""}};
     for (size_t split = 0; split <= resp.size(); split++) {
       RespDecoder d;
       vector<vector<string>> got;
@@ -77,9 +77,9 @@ int main() {
       CHECK(got == want);
       CHECK(d.buffered() == 0);
     }
-    for (string bad : {"*0\r\n", "*-1\r\n", "*2\r\n+OK\r\n",
-                       "*1\r\n$3\r\nGETxx", "*1\r\n$70000\r\n",
-                       "*abc\r\n", "*1025\r\n", "*1\r\n$-1\r\n"}) {
+    for (string bad :
+         {"*0\r\n", "*-1\r\n", "*2\r\n+OK\r\n", "*1\r\n$3\r\nGETxx",
+          "*1\r\n$70000\r\n", "*abc\r\n", "*1025\r\n", "*1\r\n$-1\r\n"}) {
       RespDecoder d;
       vector<string> args;
       d.feed(bad.data(), bad.size());
@@ -100,9 +100,11 @@ int main() {
     CHECK_EQ(respTranslate({"COMMAND", "DOCS"}).reply, "*0\r\n");
     CHECK(respTranslate({"SET", "a b", "c"}).reply.find("whitespace") !=
           string::npos);
-    CHECK(respTranslate({"SET", "k", "v", "EX", "10"}).reply.find("arguments") !=
-          string::npos);
-    CHECK(respTranslate({"LPUSH", "x", "y"}).reply.rfind("-ERR unknown", 0) == 0);
+    CHECK(
+        respTranslate({"SET", "k", "v", "EX", "10"}).reply.find("arguments") !=
+        string::npos);
+    CHECK(respTranslate({"LPUSH", "x", "y"}).reply.rfind("-ERR unknown", 0) ==
+          0);
     CHECK(respTranslate({"GET", ""}).reply.find("empty") != string::npos);
 
     CHECK_EQ(respReply('s', "OK"), "+OK\r\n");

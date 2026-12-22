@@ -241,6 +241,12 @@ class EventLoopServer(Protocol, unittest.TestCase):
     extra = ("--event-loop",)
 
 
+class UnbatchedThreadServer(Protocol, unittest.TestCase):
+    """The version 1 one-request-at-a-time path (--no-pipeline-batch)."""
+
+    extra = ("--no-pipeline-batch",)
+
+
 class Lifecycle(unittest.TestCase):
     def test_sigterm_with_connected_client(self):
         srv = Server("--idle-ms", "60000")
