@@ -75,6 +75,17 @@ build/server --shards 16 --path data/db --mode group
 python3 client.py SET counter 9 && python3 client.py INCR counter
 ```
 
+The server also speaks the basic Redis protocol (RESP) on the same port, so
+`redis-cli` and `redis-benchmark` work against it:
+
+```bash
+redis-cli -p 16379 SET greeting hello && redis-cli -p 16379 GET greeting
+```
+
+```bash
+redis-benchmark -p 16379 -t set,get,incr -n 100000 -c 50 -q
+```
+
 Stop it with Ctrl+C (SIGTERM and SIGINT stop it cleanly), then remove the
 data with `rm -r data`. Without `--path` the server is memory-only. The
 version 1 form `build/server 16 data/db [buffered]` still works.
@@ -83,8 +94,8 @@ version 1 form `build/server 16 data/db [buffered]` still works.
 
 ```mermaid
 flowchart LR
-  C[Clients] -->|"4-byte length + tokens"| S["server.cpp<br/>thread per connection<br/>(--event-loop: epoll prototype)"]
-  S --> P["protocol.cpp<br/>FrameDecoder, parseCommand"]
+  C[Clients] -->|"4-byte length + tokens,<br/>or RESP"| S["server.cpp<br/>thread per connection<br/>(--event-loop: epoll prototype)"]
+  S --> P["protocol.cpp<br/>FrameDecoder / RespDecoder,<br/>parseCommand"]
   P --> R["Store::run<br/>lock shards once each,<br/>ascending order"]
   R -->|reads| M[("16 shards<br/>unordered_map")]
   R -->|writes| L["log lock<br/>capacity check, append"]
@@ -109,10 +120,17 @@ handling and locking, then [persist.cpp](persist.cpp) (`Log::recover`,
 ## Commands
 
 `SET key value`, `GET key`, `DEL key`, `EXPIRE key seconds`, `TTL key`,
-`INCR key`, `MGET key...`, `SNAPSHOT`, `STATS`. Frames are a 4-byte
+`INCR key`, `MGET key...`, `SNAPSHOT`, `STATS`. Native frames are a 4-byte
 big-endian length and 1-65,536 bytes of whitespace-separated tokens. Missing
 keys read as `(nil)`, so that string cannot be stored meaningfully. Full rules
 are in [docs/DESIGN.md](docs/DESIGN.md).
+
+RESP clients are recognized by their first byte (`*` or a letter; native
+frames start with 0x00 or 0x01). They get the same commands in their basic
+form (no `SET ... EX`, `DEL` of one key), plus `PING`; `COMMAND` and `CONFIG`
+answer with an empty list so the Redis tools start. Pipelined RESP requests
+that arrive together are answered with one `send()`. Arguments with
+whitespace are rejected with an error, as in the native protocol.
 
 | Server flag | Default | Meaning |
 |---|---|---|

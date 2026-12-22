@@ -68,10 +68,10 @@ jobs:
       - name: Build fuzz targets (ASan + UBSan)
         run: |
           CXX=clang++-18 cmake -S . -B build-fuzz -DFLASHKV_FUZZ=ON -DFLASHKV_SANITIZE=address,undefined
-          cmake --build build-fuzz -j2 --target fuzz_protocol fuzz_store fuzz_recover
+          cmake --build build-fuzz -j2 --target fuzz_protocol fuzz_resp fuzz_store fuzz_recover
       - name: Fuzz each target for 60 seconds
         run: |
-          for t in protocol store recover; do
+          for t in protocol resp store recover; do
             mkdir -p "$RUNNER_TEMP/corpus/$t" && cp fuzz/corpus/$t/* "$RUNNER_TEMP/corpus/$t/"
             (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/build-fuzz/fuzz_$t" "corpus/$t" -max_total_time=60 -timeout=10)
           done

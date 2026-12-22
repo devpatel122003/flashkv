@@ -54,5 +54,64 @@ int main() {
     string out;
     CHECK(d.next(out) == FrameDecoder::Status::BadLength);
   }
+
+  // RESP: arrays of bulk strings and inline commands, split at every byte.
+  {
+    string resp = "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$5\r\nhello\r\n"
+                  "PING\r\n"
+                  "*2\r\n$3\r\nGET\r\n$1\r\na\r\n"
+                  "get  b\n"
+                  "*1\r\n$0\r\n\r\n";
+    vector<vector<string>> want{{"SET", "a", "hello"}, {"PING"}, {"GET", "a"},
+                                {"get", "b"}, {""}};
+    for (size_t split = 0; split <= resp.size(); split++) {
+      RespDecoder d;
+      vector<vector<string>> got;
+      vector<string> args;
+      d.feed(resp.data(), split);
+      while (d.next(args) == RespDecoder::Status::Ok)
+        got.push_back(args);
+      d.feed(resp.data() + split, resp.size() - split);
+      while (d.next(args) == RespDecoder::Status::Ok)
+        got.push_back(args);
+      CHECK(got == want);
+      CHECK(d.buffered() == 0);
+    }
+    for (string bad : {"*0\r\n", "*-1\r\n", "*2\r\n+OK\r\n",
+                       "*1\r\n$3\r\nGETxx", "*1\r\n$70000\r\n",
+                       "*abc\r\n", "*1025\r\n", "*1\r\n$-1\r\n"}) {
+      RespDecoder d;
+      vector<string> args;
+      d.feed(bad.data(), bad.size());
+      CHECK(d.next(args) == RespDecoder::Status::Bad);
+    }
+    RespDecoder partial; // an unterminated header is incomplete, not bad
+    vector<string> args;
+    partial.feed("*2\r\n$3", 7);
+    CHECK(partial.next(args) == RespDecoder::Status::NeedMore);
+
+    CHECK(looksLikeResp('*') && looksLikeResp('g') && looksLikeResp('P'));
+    CHECK(!looksLikeResp('\0') && !looksLikeResp('\x01'));
+
+    auto t = respTranslate({"set", "k", "v"});
+    CHECK(t.reply.empty() && t.native == "SET k v" && t.kind == 's');
+    CHECK_EQ(respTranslate({"PING"}).reply, "+PONG\r\n");
+    CHECK_EQ(respTranslate({"ping", "hi"}).reply, "$2\r\nhi\r\n");
+    CHECK_EQ(respTranslate({"COMMAND", "DOCS"}).reply, "*0\r\n");
+    CHECK(respTranslate({"SET", "a b", "c"}).reply.find("whitespace") !=
+          string::npos);
+    CHECK(respTranslate({"SET", "k", "v", "EX", "10"}).reply.find("arguments") !=
+          string::npos);
+    CHECK(respTranslate({"LPUSH", "x", "y"}).reply.rfind("-ERR unknown", 0) == 0);
+    CHECK(respTranslate({"GET", ""}).reply.find("empty") != string::npos);
+
+    CHECK_EQ(respReply('s', "OK"), "+OK\r\n");
+    CHECK_EQ(respReply('b', "v"), "$1\r\nv\r\n");
+    CHECK_EQ(respReply('b', "(nil)"), "$-1\r\n");
+    CHECK_EQ(respReply('i', "-2"), ":-2\r\n");
+    CHECK_EQ(respReply('a', "1 (nil) 3"),
+             "*3\r\n$1\r\n1\r\n$-1\r\n$1\r\n3\r\n");
+    CHECK_EQ(respReply('i', "ERR type"), "-ERR type\r\n");
+  }
   DONE("protocol");
 }
