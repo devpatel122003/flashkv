@@ -163,23 +163,51 @@ Store::Outcome Store::attempt(const Command &cmd, bool allShards, S &reply) {
   vector<unique_lock<mutex>> locks;
   for (auto i : order)
     locks.push_back(timedLock(shards[i].lock, shardWaitNs, shardContended));
-  return execute(cmd, allShards, reply, nullptr);
+  uint64_t waitFor = 0;
+  auto out = execute(cmd, allShards, reply, waitFor);
+  if (out == Outcome::NeedEviction)
+    return out;
+  locks.clear(); // never hold a shard lock while waiting for an fsync
+  if (!durableBy(waitFor))
+    reply = "ERR storage";
+  return Outcome::Done;
 }
 
-// Runs one command. The caller holds the shard locks for its keys (or all of
-// them when allShards). With a batch, a group-mode write is applied at once
-// and recorded for undo instead of waiting for its fsync; runBatch waits once
-// for the whole batch before any lock is released.
+// Group mode: true once everything up to `lsn` is on disk (immediately if it
+// already is or lsn is 0). A failed fdatasync stops all writes.
+bool Store::durableBy(uint64_t lsn) {
+  if (!lsn || !log || opt.mode != Durability::Group)
+    return true;
+  if (log->waitDurable(lsn))
+    return true;
+  auto g = lockLog();
+  failed = true;
+  return false;
+}
+
+// Runs one command; the caller holds the shard locks for its keys (or all of
+// them when allShards) and must not reply before durableBy(waitFor).
+//
+// Group commit visibility: a write is applied to memory at once, tagged with
+// its LSN, and the writer waits for its fsync after releasing every lock. A
+// reader that sees a value (or, for a missing key, the shard's latest write,
+// which may be a pending delete) waits until that LSN is durable before it
+// replies. So no client is ever told about a value that might not survive a
+// crash, and nobody holds a shard lock during an fsync.
 Store::Outcome Store::execute(const Command &cmd, bool allShards, S &reply,
-                              Batch *batch) {
+                              uint64_t &waitFor) {
   const S &op = cmd.op;
   I now = clock();
   bool track = opt.evict != Evict::Reject;
   auto find = [&](const S &key) -> Entry * {
-    auto &m = shards[shard(key)].data;
+    auto &sh = shards[shard(key)];
+    auto &m = sh.data;
     auto it = m.find(key);
-    if (it == m.end())
+    if (it == m.end()) {
+      waitFor = max(waitFor, sh.lastLsn);
       return nullptr;
+    }
+    waitFor = max(waitFor, it->second.lsn);
     if (it->second.expiry && it->second.expiry <= now) {
       auto g = lockLog();
       used -= key.size() + it->second.value.size();
@@ -265,9 +293,12 @@ Store::Outcome Store::execute(const Command &cmd, bool allShards, S &reply,
   Mutation mu{v.empty(), k, v, e};
   uint64_t lsn = 0;
   if (log) {
-    for (auto &ev : evicted)
+    for (auto &ev : evicted) {
       if (!(lsn = log->append(ev)))
         break;
+      auto &vs = shards[shard(ev.key)]; // every shard is locked when evicting
+      vs.lastLsn = max(vs.lastLsn, lsn);
+    }
     if (evicted.empty() || lsn)
       lsn = log->append(mu);
     if (!lsn || (opt.mode == Durability::Sync && !log->syncSerial())) {
@@ -276,41 +307,20 @@ Store::Outcome Store::execute(const Command &cmd, bool allShards, S &reply,
     }
   }
   used = used - before + after;
-  auto apply = [&] {
-    auto &m = shards[shard(k)].data;
-    if (v.empty())
-      m.erase(k);
-    else
-      m[k] = Entry{v, e, track ? ++tick : 0, cur ? cur->hits : 0};
-  };
-  if (opt.mode != Durability::Group) {
-    apply();
-    return reply = out, Outcome::Done;
-  }
-  if (batch) {
-    batch->undo.push_back(
-        {k, cur != nullptr, cur ? *cur : Entry{}, before, after});
-    batch->lsn = lsn;
-    apply();
-    return reply = out, Outcome::Done;
-  }
-  // Group commit: release the log lock so writers on other shards can append
-  // and share one fdatasync; keep this key's shard locked until it is durable
-  // so no reader can see a value that might not survive a crash.
-  g.unlock();
-  if (!log->waitDurable(lsn)) {
-    auto g2 = lockLog();
-    failed = true;
-    return reply = "ERR storage", Outcome::Done;
-  }
-  apply();
+  auto &sh = shards[shard(k)];
+  if (v.empty())
+    sh.data.erase(k);
+  else
+    sh.data[k] = Entry{v, e, track ? ++tick : 0, cur ? cur->hits : 0, lsn};
+  sh.lastLsn = max(sh.lastLsn, lsn);
+  waitFor = max(waitFor, lsn); // in group mode, reply once this is durable
   return reply = out, Outcome::Done;
 }
 
 vector<S> Store::runBatch(const vector<S> &requests) {
   vector<S> replies;
   replies.reserve(requests.size());
-  // Batching only changes anything when writes wait for a shared fsync.
+  // Batching only changes anything when replies wait for a shared fsync.
   bool batchable = log && opt.mode == Durability::Group && requests.size() > 1;
   if (!batchable) {
     for (auto &r : requests)
@@ -344,8 +354,8 @@ vector<S> Store::runBatch(const vector<S> &requests) {
     vector<unique_lock<mutex>> locks;
     for (auto n : order)
       locks.push_back(timedLock(shards[n].lock, shardWaitNs, shardContended));
-    Batch batch;
-    size_t first = replies.size();
+    uint64_t waitFor = 0;
+    size_t first = replies.size(), writes = 0;
     for (size_t n = 0; n < cmds.size(); n++) {
       if (errs[n]) {
         replies.push_back(errs[n]);
@@ -353,31 +363,20 @@ vector<S> Store::runBatch(const vector<S> &requests) {
       }
       ops++;
       S reply;
-      execute(cmds[n], all, reply, &batch);
+      execute(cmds[n], all, reply, waitFor);
+      writes +=
+          cmds[n].op != "GET" && cmds[n].op != "MGET" && cmds[n].op != "TTL";
       replies.push_back(reply);
     }
-    if (!batch.undo.empty()) {
+    locks.clear();
+    if (writes) {
       batches++;
-      batchedWrites += batch.undo.size();
-      if (!log->waitDurable(batch.lsn)) {
-        // Outcome unknown: undo in memory (the shards are still locked, so
-        // nobody saw these values) and report every reply in the batch.
-        // Keys evicted to make room are not restored; their deletions may
-        // or may not be on disk, like the batch's own records.
-        auto g = lockLog();
-        failed = true;
-        for (auto u = batch.undo.rbegin(); u != batch.undo.rend(); ++u) {
-          auto &m = shards[shard(u->key)].data;
-          if (u->existed)
-            m[u->key] = u->old;
-          else
-            m.erase(u->key);
-          used = used - u->after + u->before;
-        }
-        for (size_t n = first; n < replies.size(); n++)
-          replies[n] = "ERR storage";
-      }
+      batchedWrites += writes;
     }
+    // One wait covers every write in the batch and everything it read.
+    if (!durableBy(waitFor))
+      for (size_t n = first; n < replies.size(); n++)
+        replies[n] = "ERR storage";
     i = j;
   }
   return replies;
@@ -430,18 +429,29 @@ S Store::snapshot() {
   // writes continue. Every record after `cut` is in the new segment and holds
   // the key's full resolved state, so replaying it over a copy that already
   // includes it gives the same result. Peak extra memory is one shard.
+  if (crashHook)
+    crashHook("copy-started");
+  // In group mode the copy can include values whose records are not yet
+  // durable; the snapshot is published only after they are, so a crash can
+  // never recover a value that was never on disk in the log.
   size_t next = 0;
+  uint64_t newest = 0;
   auto emit = [&](vector<Mutation> &batch) {
     auto &sh = shards[next++];
     auto guard = timedLock(sh.lock, shardWaitNs, shardContended);
     batch.reserve(sh.data.size());
-    for (auto &[k, en] : sh.data)
+    for (auto &[k, en] : sh.data) {
       batch.push_back(Mutation{false, k, en.value, en.expiry});
+      newest = max(newest, en.lsn);
+    }
     return next < shards.size();
   };
   S err;
-  if (!log->writeSnapshot(uint64_t(gen), cut, emit, err) ||
-      !log->publish(uint64_t(gen), err))
+  if (!log->writeSnapshot(uint64_t(gen), cut, emit, err))
+    return "ERR snapshot";
+  if (!durableBy(newest))
+    return "ERR storage";
+  if (!log->publish(uint64_t(gen), err))
     return "ERR snapshot";
   compactions++;
   return "OK";
