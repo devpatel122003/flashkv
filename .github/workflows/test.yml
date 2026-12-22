@@ -1,16 +1,87 @@
-name: Local fixtures
-'on':
-- push
-- pull_request
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full_benchmark:
+        description: "Also run the 48-cell benchmark (10,000 ops, 5 repeats)"
+        type: boolean
+        default: false
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-    - run: cmake -S . -B build && cmake --build build -j2
-    - run: ctest --test-dir build --output-on-failure && python client.py demo
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev clang-format
+          python -m pip install -r requirements-dev.txt
+      - name: Lint and format check
+        run: |
+          ruff check .
+          ruff format --check bench client.py tests
+          clang-format --dry-run --Werror *.cpp *.hpp tests/*.cpp tests/*.hpp bench/*.cpp
+      - name: Build
+        run: cmake -S . -B build && cmake --build build -j2
+      - name: Unit, model, crash and integration tests
+        run: ctest --test-dir build --output-on-failure --timeout 300
+      - name: Demos
+        run: |
+          python client.py demo
+          sh docs/demo/demo.sh
+      - name: Benchmark smoke test
+        run: |
+          python bench/run.py --profile smoke --out "$RUNNER_TEMP/runs"
+          ./build/bench_evict 20000 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-benchmark
+          path: ${{ runner.temp }}/runs
+          retention-days: 7
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ["address,undefined", "thread"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install zlib
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
+      - name: Allow ThreadSanitizer's memory layout
+        if: matrix.mode == 'thread'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Run
+        run: sh sanitize.sh "${{ matrix.mode }}"
+
+  benchmark-full:
+    if: github.event_name == 'workflow_dispatch' && inputs.full_benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
+      - run: cmake -S . -B build && cmake --build build -j2
+      - run: python bench/run.py --profile original --repeats 5 --out "$RUNNER_TEMP/runs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-benchmark
+          path: ${{ runner.temp }}/runs
+          retention-days: 30
