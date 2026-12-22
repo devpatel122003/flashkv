@@ -30,8 +30,12 @@
 #include <unordered_map>
 using namespace std;
 
-static volatile sig_atomic_t stopping = 0;
-static void onSignal(int) { stopping = 1; }
+// Set by the signal handler, read by every event-loop thread. A lock-free
+// atomic is safe in a handler; volatile sig_atomic_t only covers one thread,
+// and ThreadSanitizer reported it once --loops added more.
+static std::atomic<bool> stopping{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
+static void onSignal(int) { stopping = true; }
 
 // Experiment knob: emulate a slower disk by sleeping after each successful
 // fdatasync. Used to test the "slow fsync makes sharding hurt" hypothesis.
@@ -51,6 +55,7 @@ struct Config {
   int port = 16379, maxConns = 64, idleMs = 2000;
   uint64_t compactBytes = 64ull << 20;
   bool eventLoop = false;
+  int loops = 1; // event-loop threads sharing the listening socket
 };
 
 static bool transfer(int s, void *buf, size_t n, bool output) {
@@ -266,6 +271,31 @@ struct Conn {
   chrono::steady_clock::time_point active;
 };
 
+// Connections across all event loops, for the --max-conns cap.
+static atomic<int> g_loopConns{0};
+
+// A listening socket on 127.0.0.1:port, or -1 after printing why not. With
+// reusePort, several sockets share the port and the kernel spreads new
+// connections across them by hashing the client address and port.
+static int listenOn(int port, bool reusePort) {
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  int yes = 1;
+  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+  if (reusePort)
+    setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof yes);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(uint16_t(port));
+  if (bind(s, (sockaddr *)&addr, sizeof addr) || listen(s, 64)) {
+    cerr << "flashkv: cannot listen on 127.0.0.1:" << port << ": "
+         << strerror(errno) << "\n";
+    close(s);
+    return -1;
+  }
+  return s;
+}
+
 static int runEventLoop(int s, Store &db, const Config &cfg) {
   constexpr size_t kOutCap = 1 << 20; // stop reading while this much is queued
   int ep = epoll_create1(0);
@@ -277,6 +307,7 @@ static int runEventLoop(int s, Store &db, const Config &cfg) {
     epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
     close(fd);
     conns.erase(fd);
+    --g_loopConns;
   };
   auto want = [&](int fd, Conn &c) {
     uint32_t m = (c.out.size() - c.sent < kOutCap ? EPOLLIN : 0u) |
@@ -332,7 +363,8 @@ static int runEventLoop(int s, Store &db, const Config &cfg) {
           int c = accept4(s, nullptr, nullptr, SOCK_NONBLOCK);
           if (c < 0)
             break;
-          if ((int)conns.size() >= cfg.maxConns) {
+          if (++g_loopConns > cfg.maxConns) {
+            --g_loopConns;
             close(c);
             continue;
           }
@@ -387,8 +419,36 @@ static int runEventLoop(int s, Store &db, const Config &cfg) {
       drop(fd);
   }
   for (auto &[fd, c] : conns)
-    close(fd);
+    close(fd), --g_loopConns;
   close(ep);
+  return 0;
+}
+
+static int runEventLoops(int s, Store &db, const Config &cfg) {
+  if (cfg.loops <= 1)
+    return runEventLoop(s, db, cfg);
+  // One listening socket per loop (SO_REUSEPORT). A first version shared one
+  // socket with EPOLLEXCLUSIVE, but the kernel kept waking the same loop and
+  // one thread served every connection.
+  vector<int> socks{s};
+  for (int i = 1; i < cfg.loops; i++) {
+    int extra = listenOn(cfg.port, true);
+    if (extra < 0) {
+      for (int fd : socks)
+        if (fd != s)
+          close(fd);
+      return 1;
+    }
+    socks.push_back(extra);
+  }
+  vector<thread> pool;
+  for (int fd : socks)
+    pool.emplace_back([&, fd] { runEventLoop(fd, db, cfg); });
+  for (auto &t : pool)
+    t.join();
+  for (int fd : socks)
+    if (fd != s)
+      close(fd);
   return 0;
 }
 
@@ -424,6 +484,8 @@ static bool parseArgs(int argc, char **argv, Config &cfg) {
       cfg.fsyncDelayUs = stoi(val());
     else if (a == "--event-loop")
       cfg.eventLoop = true;
+    else if (a == "--loops")
+      cfg.loops = stoi(val());
     else if (a == "--no-pipeline-batch")
       g_batch = false;
     else if (a == "--evict") {
@@ -455,6 +517,10 @@ static bool parseArgs(int argc, char **argv, Config &cfg) {
     cfg.store.mode = cfg.store.path.empty() ? Durability::Memory
                      : buffered             ? Durability::Buffered
                                             : Durability::Sync;
+  if (cfg.loops < 1 || cfg.loops > 256)
+    throw invalid_argument("--loops must be 1-256");
+  if (cfg.loops > 1 && !cfg.eventLoop)
+    throw invalid_argument("--loops needs --event-loop");
   if (cfg.store.mode == Durability::Memory && !cfg.store.path.empty())
     throw invalid_argument("--mode memory takes no path");
   if (cfg.store.mode != Durability::Memory && cfg.store.path.empty())
@@ -496,18 +562,19 @@ int main(int argc, char **argv) {
                        (r->zeroSectorTear ? " after a zero-filled sector" : "")
                  : "")
          << (r->importedLegacy ? ", imported version 1 log" : "") << ")\n";
-  int s = socket(AF_INET, SOCK_STREAM, 0);
-  int yes = 1;
-  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = htons(uint16_t(cfg.port));
-  if (bind(s, (sockaddr *)&addr, sizeof addr) || listen(s, 64)) {
-    cerr << "flashkv: cannot listen on 127.0.0.1:" << cfg.port << ": "
-         << strerror(errno) << "\n";
-    return 1;
+  bool shared = cfg.eventLoop && cfg.loops > 1;
+  if (shared) {
+    // SO_REUSEPORT would let this server bind beside another FlashKV that
+    // also uses it, silently splitting connections between the two. Probe
+    // with a plain socket first so a port already in use is refused.
+    int probe = listenOn(cfg.port, false);
+    if (probe < 0)
+      return 1;
+    close(probe);
   }
+  int s = listenOn(cfg.port, shared);
+  if (s < 0)
+    return 1;
   struct sigaction sa {};
   sa.sa_handler = onSignal;
   sigaction(SIGINT, &sa, nullptr);
@@ -525,7 +592,7 @@ int main(int argc, char **argv) {
       }
     }
   });
-  int rc = cfg.eventLoop ? runEventLoop(s, *db, cfg) : runThreads(s, *db, cfg);
+  int rc = cfg.eventLoop ? runEventLoops(s, *db, cfg) : runThreads(s, *db, cfg);
   close(s);
   quit = true;
   maintenance.join();

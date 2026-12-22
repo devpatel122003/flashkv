@@ -141,6 +141,20 @@ def command(port, text):
 LOADGEN = None
 TARGET = "flashkv"
 LEGACY = False  # version 1 binary: positional args, fixed port, no STATS
+SERVER_CPUS = ""  # taskset CPU list for the server, e.g. "0-1"
+CLIENT_CPUS = ""  # taskset CPU list for the load generator
+
+
+def parse_cpus(spec):
+    out = set()
+    for part in spec.split(","):
+        a, _, b = part.partition("-")
+        out.update(range(int(a), int(b or a) + 1))
+    return out
+
+
+def pin(cmd, cpus):
+    return ["taskset", "-c", cpus, *cmd] if cpus else cmd
 
 
 def start_redis(port, mode, workdir):
@@ -164,7 +178,9 @@ def start_redis(port, mode, workdir):
         "no",
         *persist,
     ]
-    p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(
+        pin(args, SERVER_CPUS), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
     for _ in range(500):
         try:
             with socket.create_connection(("127.0.0.1", port), 1):
@@ -204,7 +220,7 @@ def start_server(build, port, shards, mode, path, extra):
     ]
     if mode != "memory":
         args += ["--path", path]
-    p = subprocess.Popen(args, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(pin(args, SERVER_CPUS), stderr=subprocess.DEVNULL)
     for _ in range(500):
         if p.poll() is not None:
             raise RuntimeError(f"server exited with {p.returncode}: {args}")
@@ -266,7 +282,9 @@ def run_cell(args, build, cell, ops):
                     "--seed",
                     "7",
                 ]
-                subprocess.run(warm, check=True, capture_output=True, timeout=args.timeout)
+                subprocess.run(
+                    pin(warm, CLIENT_CPUS), check=True, capture_output=True, timeout=args.timeout
+                )
             cpu0 = proc_cpu(p.pid)
             if args.client == "native":
                 cmd = [
@@ -286,7 +304,11 @@ def run_cell(args, build, cell, ops):
                 cmd += ["--hot"] if hot else []
                 cmd += ["--mixed"] if mixed else []
                 out = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=args.timeout, check=False
+                    pin(cmd, CLIENT_CPUS),
+                    capture_output=True,
+                    text=True,
+                    timeout=args.timeout,
+                    check=False,
                 )
                 row = json.loads(out.stdout)
             else:
@@ -352,14 +374,19 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "bench", "runs"))
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--target", choices=["flashkv", "redis"], default="flashkv")
+    ap.add_argument("--server-cpus", default="", help="pin the server with taskset, e.g. 0-1")
+    ap.add_argument("--client-cpus", default="", help="pin the load generator, e.g. 2-3")
     ap.add_argument(
         "--legacy",
         action="store_true",
         help="drive a version 1 server binary (port 16379, positional args)",
     )
     args = ap.parse_args()
-    global LEGACY, LOADGEN, TARGET
+    global LEGACY, LOADGEN, TARGET, SERVER_CPUS, CLIENT_CPUS
     LEGACY = args.legacy
+    SERVER_CPUS, CLIENT_CPUS = args.server_cpus, args.client_cpus
+    if CLIENT_CPUS and args.client == "python":
+        os.sched_setaffinity(0, parse_cpus(CLIENT_CPUS))
     TARGET = args.target
     LOADGEN = os.path.abspath(args.loadgen) if args.loadgen else None
     base = PROFILES.get(args.profile, PROFILES["original"])
@@ -375,7 +402,13 @@ def main():
     out = os.path.join(args.out, name)
     os.makedirs(out, exist_ok=True)
     meta = metadata(args, os.path.abspath(args.build))
-    meta.update(cells=len(cells), ops_per_cell=ops, profile=args.profile)
+    meta.update(
+        cells=len(cells),
+        ops_per_cell=ops,
+        profile=args.profile,
+        server_cpus=SERVER_CPUS or "unpinned",
+        client_cpus=CLIENT_CPUS or "unpinned",
+    )
     with open(os.path.join(out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
     rng = random.Random(args.seed)
