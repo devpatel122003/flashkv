@@ -1,0 +1,77 @@
+
+MGET 4 bK
+R a
+MGET ÏTT a INCR a
+MGET a b
+DCRMñÿÿT a b
+D a( 1
+GET a
+INCR a
+MGET a b
+a
+MGET ßT a 0
+GET a
+INCR a
+MGET ! b
+›
+
+STATS
+
+
+
+STATS
+ 1/
+
+
+
+
+
+
+
+
+
+
+
+
+
+STATS
+
+
+
+
+
+STATS
+STATS
+ 0/
+
+
+
+
+
+
+
+
+
+
+
+
+STATS
+
+
+
+STATS
+ 1/
+
+
+
+öõõõõõðõ
+
+STATS
+a b
+D a 1
+GET a
+INC
+
+
+
+R aMGET ßTT

@@ -1,0 +1,14 @@
+0
+SET a ATS1
+
+TTL a
+0
+EX a
+TTL a
+ [a
+TTL a
+CK
+TIC!K
+TET a
+TTL a
+INCR-%a

@@ -1,0 +1,8 @@
+G a Íõ
+SET a 888888888441546108466
+GK
+m a
+0
+INCR a
+MGET GE Íõ
+Ta
