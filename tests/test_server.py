@@ -241,6 +241,10 @@ class EventLoopServer(Protocol, unittest.TestCase):
     extra = ("--event-loop",)
 
 
+class MultiLoopServer(Protocol, unittest.TestCase):
+    extra = ("--event-loop", "--loops", "3")
+
+
 class UnbatchedThreadServer(Protocol, unittest.TestCase):
     """The version 1 one-request-at-a-time path (--no-pipeline-batch)."""
 
@@ -259,7 +263,13 @@ class Lifecycle(unittest.TestCase):
         s.close()
 
     def test_bad_arguments(self):
-        for args in (["--mode", "sync"], ["--mode", "nope"], ["--bogus"]):
+        for args in (
+            ["--mode", "sync"],
+            ["--mode", "nope"],
+            ["--bogus"],
+            ["--loops", "2"],
+            ["--event-loop", "--loops", "0"],
+        ):
             p = subprocess.run(
                 [os.path.join(BUILD, "server"), *args],
                 capture_output=True,
@@ -268,6 +278,29 @@ class Lifecycle(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(p.returncode, 2, args)
+
+    def test_port_in_use_is_refused(self):
+        # Several loops share a port with SO_REUSEPORT; a second server must
+        # still refuse a port the first one holds instead of joining it.
+        for first, second in (
+            ((), ("--event-loop", "--loops", "2")),
+            (("--event-loop", "--loops", "2"), ("--event-loop", "--loops", "2")),
+            (("--event-loop", "--loops", "2"), ()),
+        ):
+            srv = Server(*first)
+            try:
+                p = subprocess.run(
+                    [os.path.join(BUILD, "server"), "--port", str(srv.port), *second],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 1, (first, second))
+                self.assertIn("cannot listen", p.stderr)
+                self.assertEqual(srv.call("SET a 1"), "OK")
+            finally:
+                srv.stop()
 
     def test_kill_9_keeps_acknowledged_sync_writes(self):
         with tempfile.TemporaryDirectory() as d:
