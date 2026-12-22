@@ -327,6 +327,8 @@ def figures():
     for label, title in (
         ("e8-sync-vs-group-delay0", "this disk (fdatasync median ~50 us)"),
         ("e8-sync-vs-group-delay1000", "emulated slow disk (+1 ms per fdatasync)"),
+        ("x5-sync-vs-group-delay0", "this disk, after writers stopped holding shard locks"),
+        ("x5-sync-vs-group-delay1000", "slow disk, after writers stopped holding shard locks"),
     ):
         d, meta, rows = load(label)
         if not rows:
@@ -539,17 +541,17 @@ def figures():
     # 6. Redis.
     data, trows, used = {}, [], []
     for label, target in (
-        ("x3-redis-pipe1", "Redis"),
-        ("x3-flashkv-pipe1", "FlashKV"),
-        ("x3-redis-pipe16", "Redis"),
-        ("x3-flashkv-pipe16", "FlashKV"),
+        ("x9-redis-d1", "Redis"),
+        ("x9-flashkv-d1", "FlashKV"),
+        ("x9-redis-d16", "Redis"),
+        ("x9-flashkv-d16", "FlashKV"),
     ):
         d, meta, rows = load(label)
         if not rows:
             missing.append(label)
             continue
         used.append(d)
-        depth = 1 if label.endswith("pipe1") else 16
+        depth = 1 if label.endswith("d1") else 16
         g = group(rows, lambda r: (r["mode"], r["clients"]), "ops_sec")
         for (mode, cl), s in g.items():
             if cl != 50:
@@ -564,7 +566,7 @@ def figures():
             data[(grp, key)] = s
             trows.append([grp, key, s["n"], fmt(s["med"]), f"{fmt(s['min'])} to {fmt(s['max'])}"])
     if used:
-        rv = load("x3-redis-pipe1")[1] or {}
+        rv = load("x9-redis-d1")[1] or {}
         series = [
             "Redis (no persistence)",
             "FlashKV (no persistence)",
@@ -582,9 +584,12 @@ def figures():
                 "redis",
                 "6. Redis through the same load generator (50 clients)",
                 f"{rv.get('redis_version', 'redis-server')}. Same client, keys, 20% INCR, "
-                "concurrency and pipeline depth. Redis is single-threaded; FlashKV uses 16 shards "
-                "and a thread per connection. 'Ack after fsync' compares Redis appendfsync always "
-                "with FlashKV group commit; both reply only after an fsync covers the write.",
+                "concurrency and pipeline depth; 200,000 ops, 5 repeats. Each server pinned to "
+                "CPUs 0-1 and the load generator to CPUs 2-3. Redis serves commands on one main "
+                "thread; FlashKV uses 16 shards and a thread per connection, so it can use both "
+                "CPUs. Redis is driven over RESP and FlashKV over its native framing. 'Ack after "
+                "fsync' compares Redis appendfsync always with FlashKV group commit; both reply "
+                "only after an fsync covers the write.",
                 hbars("Redis comparison", groups, series, data, " ops/s"),
                 table(
                     ["Setup", "Server", "Runs", "Median ops/s", "Range"], trows, "Redis comparison"
@@ -749,6 +754,219 @@ def figures():
         )
     else:
         missing.append("inproc")
+
+    # 10. Durable pipelined writes: batching, then lock-free waits.
+    variants = [
+        ("x4-flashkv-pipe16-nobatch", "one fsync wait per request"),
+        ("x4-flashkv-pipe16-batch", "batched, shard locks held"),
+        ("x5-flashkv-pipe16", "batched, shard locks released"),
+        ("x4-redis-pipe16", "Redis appendfsync always"),
+    ]
+    data, trows, used, names = {}, [], [], []
+    for label, name in variants:
+        d, meta, rows = load(label)
+        if not rows:
+            missing.append(label)
+            continue
+        used.append(d)
+        names.append(name)
+        g = group(rows, lambda r: r["clients"], "ops_sec")
+        p = group(rows, lambda r: r["clients"], "p99_us")
+        for cl, st in sorted(g.items()):
+            data[(f"{cl} clients", name)] = st
+            sy = [
+                int(r["stats"]["synced_records"]) / max(1, int(r["stats"]["syncs"]))
+                for r in rows
+                if r["clients"] == cl and r.get("stats", {}).get("syncs")
+            ]
+            trows.append(
+                [
+                    name,
+                    cl,
+                    st["n"],
+                    fmt(st["med"]),
+                    f"{fmt(st['min'])} to {fmt(st['max'])}",
+                    f"{p[cl]['med'] / 1000:.2f}",
+                    f"{statistics.median(sy):.1f}" if sy else "-",
+                ]
+            )
+    if names:
+        figs.append(
+            (
+                "pipeline",
+                "10. Durable writes at pipeline depth 16",
+                "Group commit, 16 shards, uniform keys, 20% INCR, 200,000 ops, 5 repeats, "
+                "unpinned. First each pipelined write waited for its own fsync; then a "
+                "connection's pipelined requests were run as one batch with one wait; then "
+                "writers stopped holding shard locks during that wait and readers wait for the "
+                "log record they observed instead.",
+                hbars(
+                    "Depth 16, ack after fsync",
+                    ["10 clients", "50 clients"],
+                    names,
+                    data,
+                    " ops/s",
+                ),
+                table(
+                    [
+                        "Server",
+                        "Clients",
+                        "Runs",
+                        "Median ops/s",
+                        "Range",
+                        "Median p99 ms",
+                        "Records per fsync",
+                    ],
+                    trows,
+                    "Durable pipelined writes",
+                ),
+                ", ".join(used),
+            )
+        )
+
+    # 11. Several event loops.
+    variants = [
+        ("x7-loops-threads", "thread per connection"),
+        ("x7-loops-1", "1 event loop"),
+        ("x7-loops-2-epollexclusive", "2 loops, shared socket (EPOLLEXCLUSIVE)"),
+        ("x7-loops-2-reuseport", "2 loops, SO_REUSEPORT"),
+        ("x7-loops-4-reuseport", "4 loops, SO_REUSEPORT"),
+    ]
+    data, trows, used, names = {}, [], [], []
+    for label, name in variants:
+        d, meta, rows = load(label)
+        if not rows:
+            missing.append(label)
+            continue
+        used.append(d)
+        names.append(name)
+        g = group(rows, lambda r: r["clients"], "ops_sec")
+        p = group(rows, lambda r: r["clients"], "p99_us")
+        for cl, st in sorted(g.items()):
+            data[(name, f"{cl} clients")] = st
+            trows.append(
+                [
+                    name,
+                    cl,
+                    st["n"],
+                    fmt(st["med"]),
+                    f"{fmt(st['min'])} to {fmt(st['max'])}",
+                    f"{p[cl]['med'] / 1000:.2f}",
+                ]
+            )
+    if names:
+        figs.append(
+            (
+                "loops",
+                "11. One event loop, several, or a thread per connection",
+                "Memory mode, 16 shards, depth 1, uniform keys, 20% INCR, 200,000 ops, 5 repeats. "
+                "Server pinned to CPUs 0-1, load generator to 2-3. The shared-socket version was "
+                "a first attempt: per-thread CPU times showed one loop serving every connection.",
+                hbars("Event loops", names, ["10 clients", "50 clients"], data, " ops/s"),
+                table(
+                    ["Server", "Clients", "Runs", "Median ops/s", "Range", "Median p99 ms"],
+                    trows,
+                    "Event loops",
+                ),
+                ", ".join(used),
+            )
+        )
+
+    # 12. How long a group-commit leader waits for company.
+    data, trows, used = {}, [], []
+    for delay, disk in ((0, "this disk"), (1000, "+1 ms per fdatasync")):
+        for wait in (0, 100, 500):
+            label = f"x8-groupwait-d{delay}-w{wait}"
+            d, meta, rows = load(label)
+            if not rows:
+                missing.append(label)
+                continue
+            used.append(d)
+            g = summary([r["ops_sec"] for r in rows])
+            data[(disk, f"wait {wait} us")] = g
+            rec = statistics.median(
+                int(r["stats"]["synced_records"]) / max(1, int(r["stats"]["syncs"])) for r in rows
+            )
+            p99 = statistics.median(r["p99_us"] for r in rows) / 1000
+            trows.append(
+                [
+                    disk,
+                    wait,
+                    g["n"],
+                    fmt(g["med"]),
+                    f"{fmt(g['min'])} to {fmt(g['max'])}",
+                    f"{p99:.2f}",
+                    f"{rec:.1f}",
+                ]
+            )
+    if used:
+        figs.append(
+            (
+                "groupwait",
+                "12. Group commit: waiting for more writers before the fsync",
+                "--group-wait-us lets the leader wait for more records before it syncs. Group "
+                "mode, 16 shards, 50 clients, depth 1, 100,000 ops, 7 repeats, server pinned to "
+                "CPUs 0-1 and load generator to 2-3.",
+                hbars(
+                    "Group wait",
+                    ["this disk", "+1 ms per fdatasync"],
+                    ["wait 0 us", "wait 100 us", "wait 500 us"],
+                    data,
+                    " ops/s",
+                ),
+                table(
+                    [
+                        "Disk",
+                        "Wait us",
+                        "Runs",
+                        "Median ops/s",
+                        "Range",
+                        "Median p99 ms",
+                        "Records per fsync",
+                    ],
+                    trows,
+                    "Group wait",
+                ),
+                ", ".join(used),
+            )
+        )
+
+    # 13. Memory per key before and after packing the entry.
+    data, trows, used = {}, [], []
+    for label, name in (
+        ("x6-memory-before", "64-bit LRU clock"),
+        ("x6-memory-after", "32-bit LRU clock"),
+    ):
+        d, meta, rows = load(label)
+        if not rows:
+            missing.append(label)
+            continue
+        used.append(d)
+        gb = group(rows, lambda r: r["keys"], "bytes_per_key")
+        for k, st in sorted(gb.items()):
+            data[(f"{k:,} keys", name)] = st
+            trows.append([name, f"{k:,}", st["n"], f"{st['med']:.1f}"])
+    if used:
+        figs.append(
+            (
+                "memory",
+                "13. Memory per key with the per-entry log position",
+                "Each entry now records the log position of its last write so readers can wait "
+                "for exactly that record. With a 64-bit LRU clock the hash-map node needed 112 "
+                "bytes (malloc's 128-byte class); a 32-bit clock brings it to 104 (the 112 "
+                "class). 16 shards, 16-byte values, (RSS after load - RSS empty) / keys, "
+                "3 repeats.",
+                hbars(
+                    "Memory per key",
+                    sorted({g for g, _ in data}, key=lambda x: int(x.split()[0].replace(",", ""))),
+                    ["64-bit LRU clock", "32-bit LRU clock"],
+                    data,
+                    " B",
+                ),
+                table(["Entry", "Keys", "Runs", "Median bytes per key"], trows, "Memory per key"),
+                ", ".join(used),
+            )
+        )
     return figs, missing
 
 

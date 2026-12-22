@@ -1,5 +1,40 @@
 # Release notes (draft, not published)
 
+## v0.3.0 (draft): RESP, pipelined group commit, fuzzing
+
+### Protocol and behaviour
+* The server also speaks basic RESP on the same port, detected by the first
+  byte, so `redis-cli` and `redis-benchmark` work. Native frames are unchanged.
+* Pipelined requests on one connection run as one batch with one fsync wait
+  (`--no-pipeline-batch` restores one at a time).
+* Group mode no longer holds shard locks during the fsync; reads wait for
+  the log position of what they read. Same guarantee, higher throughput.
+* `--event-loop --loops N`: several epoll loops, each with its own
+  `SO_REUSEPORT` socket. The server refuses a port already in use.
+
+### Durability
+* A zero-filled sector inside the newest segment's tail is treated as a torn
+  write, not corruption (found by the power-loss simulation).
+* Log rotation syncs the old segment before creating the next one (found by
+  the power-loss simulation).
+* Fixed: the thread server could lose track of a connection whose fd number
+  was reused, then wait out the idle timeout at shutdown and exit with code 3
+  (found as a flaky test under ThreadSanitizer; predates this release).
+
+### Testing and tooling
+* libFuzzer targets for the native decoder, RESP decoder, command execution
+  and recovery; corpora replay in ctest.
+* In-process power-loss simulation over prefixes of synced and unsynced
+  writes and directory operations.
+* Line coverage (`coverage.sh`, CI job), and `sanitize.sh` now runs the
+  server tests against sanitized servers.
+* `bench/run.py --server-cpus/--client-cpus` pins with `taskset`.
+* Animated demo recorded from a real run (`docs/demo/record.py`), and a
+  `pages` workflow that publishes the benchmark explorer once Pages is on.
+
+### Verification for this draft
+Local only until hosted CI runs on the branch; see the pull request.
+
 ## v0.2.0: generation log, group commit and a benchmark lab
 
 ### Protocol and behaviour
@@ -37,7 +72,7 @@
 ### Verification for this draft
 See the status table in the pull request or the session report: unit,
 model-based, crash-point and integration tests, both sanitizer modes, demo and
-benchmark smoke test run locally. Hosted CI has not run on this branch yet.
+benchmark smoke test run locally. Hosted CI passed on the v0.2.0 pull request.
 
 ## Suggested repository metadata (not applied)
 

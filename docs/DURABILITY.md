@@ -20,11 +20,16 @@ statement are named in brackets.
 * In sync and group modes a write is never acknowledged before its bytes are
   covered by a successful `fdatasync`. [`test_persist: ackOrdering`, checked
   with an `Io` wrapper that records written and synced byte ranges per file]
-* In group mode the writer keeps its key's shard locked until the record is
-  durable, so no other client can read a value that might not survive a crash.
-  Writers on *other* shards append while the fsync runs and share the next
-  one. With one shard there is never more than one writer in flight, so group
-  mode behaves exactly like sync mode.
+* In group mode a write is applied in memory right after its record is
+  appended, and the entry remembers the record's log sequence number (LSN).
+  The writer releases its locks and replies once that LSN is durable. A read
+  waits for the LSN of each entry it returns, or for the shard's newest LSN
+  if the key is missing, so no client reads a value or an absence that a
+  crash could undo. A snapshot waits for the newest LSN it copied before it
+  is published. If the covering fsync fails, waiting reads also get
+  `ERR storage`. [`test_persist: pipelineBatch`, mutation-checked]
+* Pipelined requests on one connection run as one batch: their records share
+  the batch's fsync wait instead of each waiting in turn.
 * Group commit caps: `--group-wait-us N` (default 0) lets the leader wait up
   to N microseconds for more writers, and `--group-batch N` (default 0, no
   cap) wakes it early once N writers are waiting. Both defaults mean "sync as
